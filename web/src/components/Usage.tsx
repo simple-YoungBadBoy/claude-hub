@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import ServerLoad from "./ServerLoad";
 import { api } from "../api";
 import type { UsageCounts, UsageReport } from "../types";
@@ -60,12 +60,17 @@ export default function Usage({ onToast }: { onToast: (m: string, err?: boolean)
   const [busy, setBusy] = useState(false);
   const [metric, setMetric] = useState<"total" | "output">("total");
 
+  const lastErr = useRef("");
   const load = useCallback(async () => {
     setBusy(true);
     try {
       setR(await api<UsageReport>("/api/usage"));
+      lastErr.current = "";
     } catch (e) {
-      onToast(`读取用量失败：${(e as Error).message}`, true);
+      // say it once, not every 30 s while the server is away
+      const msg = (e as Error).message;
+      if (msg !== lastErr.current) onToast(`读取用量失败：${msg}`, true);
+      lastErr.current = msg;
     } finally {
       setBusy(false);
     }
@@ -73,7 +78,7 @@ export default function Usage({ onToast }: { onToast: (m: string, err?: boolean)
 
   useEffect(() => {
     void load();
-    const t = setInterval(() => void load(), 30_000);
+    const t = setInterval(() => !document.hidden && void load(), 30_000);
     return () => clearInterval(t);
   }, [load]);
 

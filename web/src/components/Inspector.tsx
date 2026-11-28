@@ -21,6 +21,7 @@ type FileView = { path: string; dir: boolean; text?: string; binary?: boolean; s
 type Props = {
   session: string;
   status: string;
+  active: boolean; // its terminal is on screen
   tab: InspectTab;
   file?: { path: string; n: number }; // a path to open in the files tab
   onTab: (t: InspectTab) => void;
@@ -29,7 +30,12 @@ type Props = {
 
 const enc = encodeURIComponent;
 
-export default function Inspector({ session, status, tab, file, onTab, onClose }: Props) {
+export default function Inspector({ session, status, active, tab, file, onTab, onClose }: Props) {
+  // while its terminal is hidden, status changes don't trigger reloads; the
+  // latest one is picked up when it shows again
+  const seen = useRef(status);
+  if (active) seen.current = status;
+  const st = seen.current;
   return (
     <div className="inspector">
       <div className="insp-tabs">
@@ -50,8 +56,8 @@ export default function Inspector({ session, status, tab, file, onTab, onClose }
         </button>
       </div>
       <div className="insp-body">
-        {tab === "chat" && <ChatView session={session} status={status} />}
-        {tab === "git" && <GitView session={session} status={status} />}
+        {tab === "chat" && <ChatView session={session} status={st} active={active} />}
+        {tab === "git" && <GitView session={session} status={st} />}
         {tab === "files" && <FilesView session={session} file={file} />}
       </div>
     </div>
@@ -80,17 +86,19 @@ function useLoad<T>(url: string | null, deps: unknown[]) {
   return { data, err, loading, reload: load, setData };
 }
 
-function ChatView({ session, status }: { session: string; status: string }) {
+function ChatView({ session, status, active }: { session: string; status: string; active: boolean }) {
   const [data, setData] = useState<Chat | null>(null);
   const [err, setErr] = useState("");
   const key = useRef("");
   const seq = useRef(0);
+  const busy = useRef(false); // a request is in flight
   const box = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   // only download the conversation again when the transcript changed
   const reload = useCallback(() => {
     const n = ++seq.current;
     const since = key.current ? `?since=${enc(key.current)}` : "";
+    busy.current = true;
     api<Chat & { unchanged?: boolean; key?: string }>(`/api/sessions/${enc(session)}/chat${since}`)
       .then((d) => {
         if (n !== seq.current) return;
@@ -99,7 +107,8 @@ function ChatView({ session, status }: { session: string; status: string }) {
         key.current = d.key ?? "";
         setData(d);
       })
-      .catch((e) => n === seq.current && setErr((e as Error).message));
+      .catch((e) => n === seq.current && setErr((e as Error).message))
+      .finally(() => n === seq.current && (busy.current = false));
   }, [session]);
   useEffect(() => {
     key.current = "";
@@ -108,10 +117,12 @@ function ChatView({ session, status }: { session: string; status: string }) {
   useEffect(reload, [reload, status]);
   // refresh while Claude works; follow the bottom unless the reader scrolled up
   useEffect(() => {
-    if (status !== "working") return;
-    const t = setInterval(reload, 4000);
+    // a slow server must not pile up requests (each newer one would discard
+    // the older answers, freezing the view); nobody watches a hidden one
+    if (status !== "working" || !active) return;
+    const t = setInterval(() => !busy.current && !document.hidden && reload(), 4000);
     return () => clearInterval(t);
-  }, [status, reload]);
+  }, [status, active, reload]);
   useEffect(() => {
     const el = box.current;
     if (el && stick.current) el.scrollTop = el.scrollHeight;

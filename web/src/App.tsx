@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, connectEvents, Unauthorized } from "./api";
+import { api, connectEvents, onUnauthorized, Unauthorized } from "./api";
 import type { HubState, MahjongView, PetState, PokerView, Session } from "./types";
 import { chime, notify } from "./notify";
 import Login from "./components/Login";
@@ -65,6 +65,10 @@ export default function App() {
     return () => mq.removeEventListener("change", on);
   }, []);
   useEffect(() => save("active", active), [active]);
+
+  // logged out while open (token changed, cookie gone): check again, which
+  // shows the login screen
+  useEffect(() => onUnauthorized(() => setAuth((a) => (a === "ok" ? "checking" : a))), []);
 
   // auth check
   useEffect(() => {

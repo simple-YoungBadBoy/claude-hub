@@ -154,3 +154,42 @@ func TestSidePot(t *testing.T) {
 		t.Fatal("loser got chips")
 	}
 }
+
+func TestOddChipGoesLeftOfTheDealer(t *testing.T) {
+	tb := NewTable(Saved{Chips: 100})
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	// the dealer (seat 0) and seat 1 split a 201-chip pot
+	tb.dealer = 0
+	tb.board = cards("2c 3d 4h 5s 9c")
+	tb.deck = Deck(tb.rng)
+	tb.players[0].Hole, tb.players[0].Total, tb.players[0].Chips = cards("Ah Kd"), 100, 0
+	tb.players[1].Hole, tb.players[1].Total = cards("As Kc"), 100
+	for _, p := range tb.players[2:] {
+		p.Folded = true
+	}
+	tb.players[2].Total = 1
+	tb.street = "river"
+	c1 := tb.players[1].Chips
+	tb.finish(true)
+	if got := tb.players[1].Chips - c1; got != 101 {
+		t.Fatalf("seat left of the dealer got %d, want the odd chip (101)", got)
+	}
+	if got := tb.players[0].Chips; got != 100 {
+		t.Fatalf("dealer got %d", got)
+	}
+}
+
+func TestSaveMidHandKeepsTheBets(t *testing.T) {
+	tb := NewTable(Saved{Chips: 1000})
+	var saved Saved
+	tb.Persist = func(s Saved) { saved = s }
+	tb.mu.Lock()
+	tb.street = "flop"
+	tb.players[0].Chips, tb.players[0].Total = 400, 600 // 600 in the pot
+	tb.mu.Unlock()
+	tb.Earn(10) // a Claude task reward lands mid-hand and saves
+	if saved.Chips != 1010 {
+		t.Fatalf("a restart now would lose the pot: saved %d", saved.Chips)
+	}
+}

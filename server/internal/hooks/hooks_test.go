@@ -96,3 +96,26 @@ func TestEventNeverForwardsPayloads(t *testing.T) {
 		t.Fatal("payload leaked")
 	}
 }
+
+func TestUninstallKeepsUnknownFieldsOfSharedEntries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	cmd := "/opt/claude-hub/bin/claude-hub hook"
+	// the user's own hook shares an entry with ours and uses fields we don't model
+	os.WriteFile(path, []byte(`{"hooks":{"Stop":[{"matcher":"","hooks":[
+	  {"type":"command","command":"`+cmd+`","timeout":5},
+	  {"type":"prompt","prompt":"check the tests","async":true}
+	]}]}}`), 0o600)
+	if _, err := Uninstall(path); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	s := string(b)
+	if strings.Contains(s, cmd) {
+		t.Fatalf("our hook left behind:\n%s", s)
+	}
+	for _, want := range []string{`"prompt": "check the tests"`, `"async": true`, `"type": "prompt"`} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("lost %s:\n%s", want, s)
+		}
+	}
+}

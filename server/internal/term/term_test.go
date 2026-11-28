@@ -23,3 +23,18 @@ func TestAcquireCapsTerminals(t *testing.T) {
 		t.Fatalf("double release freed an extra slot: %v", err)
 	}
 }
+
+func TestSizeIsBounded(t *testing.T) {
+	for _, c := range []struct{ c, r, wc, wr int }{
+		{0, 0, 120, 40},
+		{-5, 30, 120, 40},
+		{80, 24, 80, 24},
+		{70000, 70000, 1000, 500}, // must not wrap around uint16
+		{1, 1, 10, 4},
+	} {
+		gc, gr := Size(c.c, c.r)
+		if int(gc) != c.wc || int(gr) != c.wr {
+			t.Errorf("Size(%d,%d) = %d,%d; want %d,%d", c.c, c.r, gc, gr, c.wc, c.wr)
+		}
+	}
+}

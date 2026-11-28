@@ -203,6 +203,7 @@ func gitCapped(dir string, max int, args ...string) ([]byte, error) {
 		"-c", "diff.external=", "-c", "core.pager=cat", "-c", "color.ui=false",
 		"-c", "log.showSignature=false"} // gpg.program is repo-configurable
 	cmd := exec.CommandContext(ctx, "git", append(base, args...)...)
+	cmd.WaitDelay = time.Second // a child holding stdout must not outlive the timeout
 	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "LC_ALL=C")
 	var out, errb bytes.Buffer
 	cmd.Stdout = &limited{w: &out, n: max}

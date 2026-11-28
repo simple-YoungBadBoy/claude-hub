@@ -76,11 +76,39 @@ func TestPruneForgetsDeadPanes(t *testing.T) {
 	h := NewHookTracker()
 	h.Apply(HookEvent{Pane: "%1", Event: "UserPromptSubmit"})
 	h.Apply(HookEvent{Pane: "%2", Event: "UserPromptSubmit"})
-	h.prune(map[string]bool{"%2": true})
+	h.prune(map[string]bool{"%2": true}, time.Now())
 	if _, _, _, ok := h.resolve("%1", "idle"); ok {
 		t.Fatal("%1 should be forgotten")
 	}
 	if _, _, _, ok := h.resolve("%2", "working"); !ok {
 		t.Fatal("%2 should be kept")
+	}
+}
+
+func TestPruneKeepsPanesNewerThanTheListing(t *testing.T) {
+	h := NewHookTracker()
+	listed := time.Now()
+	h.Apply(HookEvent{Pane: "%9", Event: "SessionStart"}) // started after List ran
+	h.prune(map[string]bool{}, listed)
+	if _, _, _, ok := h.resolve("%9", "idle"); !ok {
+		t.Fatal("a pane heard from after the listing was pruned")
+	}
+}
+
+func TestWaitingDecaysWhenDialogIsGone(t *testing.T) {
+	h := NewHookTracker()
+	h.Apply(HookEvent{Pane: "%1", Event: "PermissionRequest", Tool: "Bash"})
+	if st, _, _, _ := h.resolve("%1", "idle"); st != "waiting" {
+		t.Fatalf("fresh permission request: %q", st)
+	}
+	h.mu.Lock()
+	h.panes["%1"].at = time.Now().Add(-10 * time.Second) // dismissed with Esc a while ago
+	h.mu.Unlock()
+	var st string
+	for i := 0; i < 3; i++ {
+		st, _, _, _ = h.resolve("%1", "idle")
+	}
+	if st != "idle" {
+		t.Fatalf("stale waiting kept: %q", st)
 	}
 }

@@ -16,21 +16,24 @@ import (
 const maxIndexed = 50000
 
 type fileIndex struct {
-	at    time.Time
-	paths []string // files and directories ("dir/"), relative to the root
+	at    time.Time     // when the listing started (guarded by idxMu)
+	done  chan struct{} // closed once paths is set
+	paths []string      // files and directories ("dir/"), relative to the root
 }
 
 var (
-	idxMu sync.Mutex
+	idxMu sync.Mutex // guards idx and each entry's at; never held during I/O
 	idx   = map[string]*fileIndex{}
 )
 
 // index lists the files under dir (respecting .gitignore in a repository),
-// cached for a few seconds: completion asks on every keystroke.
+// cached for a few seconds: completion asks on every keystroke. Concurrent
+// callers for one directory share a listing; other directories don't wait.
 func index(dir string) []string {
 	idxMu.Lock()
-	defer idxMu.Unlock()
 	if c := idx[dir]; c != nil && time.Since(c.at) < 10*time.Second {
+		idxMu.Unlock()
+		<-c.done
 		return c.paths
 	}
 	for k, c := range idx { // forget other directories after a while
@@ -38,6 +41,19 @@ func index(dir string) []string {
 			delete(idx, k)
 		}
 	}
+	c := &fileIndex{at: time.Now(), done: make(chan struct{})}
+	idx[dir] = c
+	idxMu.Unlock()
+
+	c.paths = listing(dir)
+	idxMu.Lock()
+	c.at = time.Now()
+	idxMu.Unlock()
+	close(c.done)
+	return c.paths
+}
+
+func listing(dir string) []string {
 	var files []string
 	if out, err := gitAll(dir, "ls-files", "-z", "--cached", "--others", "--exclude-standard"); err == nil {
 		for _, p := range strings.Split(string(out), "\x00") {
@@ -57,7 +73,6 @@ func index(dir string) []string {
 		}
 		paths = append(paths, f)
 	}
-	idx[dir] = &fileIndex{at: time.Now(), paths: paths}
 	return paths
 }
 
@@ -66,7 +81,7 @@ func gitAll(dir string, args ...string) ([]byte, error) {
 	if _, err := git(dir, "rev-parse", "--is-inside-work-tree"); err != nil {
 		return nil, err
 	}
-	return gitCapped(dir, 32<<20, args...)
+	return gitCapped(dir, 8<<20, args...) // ~maxIndexed paths; a monorepo must not cost 100MB
 }
 
 var skipDirs = map[string]bool{".git": true, "node_modules": true, ".venv": true, "venv": true, "__pycache__": true, ".next": true, "dist": true, "build": true, "target": true, ".cache": true}

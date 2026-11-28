@@ -117,3 +117,22 @@ func TestMissingRoot(t *testing.T) {
 		t.Fatalf("%+v", r)
 	}
 }
+
+func TestLongLineHalfWrittenIsCountedOnceComplete(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now()
+	s := New(root)
+	s.MinEvery = 0
+	path := filepath.Join(root, "p", "s.jsonl")
+	// a >64KB assistant record (e.g. a big Write) caught while being appended
+	line := asst(now, "big", "m", "/p", 1, 7, 0, 0)
+	line = strings.Replace(line, `"usage"`, `"pad":"`+strings.Repeat("y", 200<<10)+`","usage"`, 1)
+	write(t, path, line[:150<<10], false)
+	if r := s.Report(); r.Today.Messages != 0 {
+		t.Fatalf("partial line counted: %+v", r.Today)
+	}
+	write(t, path, line[150<<10:], true)
+	if r := s.Report(); r.Today.Messages != 1 || r.Today.Output != 7 {
+		t.Fatalf("completed line not counted: %+v", r.Today)
+	}
+}

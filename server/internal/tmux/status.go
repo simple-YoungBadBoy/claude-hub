@@ -8,11 +8,33 @@ import (
 
 // Status classifies a Claude Code screen:
 //
-//	working — the spinner line shows "esc to interrupt"
+//	working — Claude's own busy indicator shows "esc to interrupt"
 //	waiting — a permission / choice prompt is open
 //	idle    — anything else
+//
+// When the input box is on screen, only Claude Code's own UI around it is
+// read: the footer under the box (current versions say "esc to interrupt"
+// there) and the spinner line just above it (older versions). Text in the
+// conversation that merely mentions the phrase — a reply, tool output, this
+// very file — must not keep a session "working" forever.
 func Status(screen string) string {
 	lines := strings.Split(strings.TrimRight(screen, "\n "), "\n")
+	if len(lines) > 40 {
+		lines = lines[len(lines)-40:]
+	}
+	if top, bottom := inputBox(lines); top >= 0 {
+		for _, l := range lines[bottom+1:] {
+			if strings.Contains(strings.ToLower(l), "esc to interrupt") {
+				return "working"
+			}
+		}
+		for _, l := range lines[max(0, top-6):top] {
+			if spinnerRe.MatchString(strings.ToLower(l)) {
+				return "working"
+			}
+		}
+		return "idle" // the input box is showing, so no dialog is open
+	}
 	if len(lines) > 25 {
 		lines = lines[len(lines)-25:]
 	}
@@ -27,6 +49,34 @@ func Status(screen string) string {
 	default:
 		return "idle"
 	}
+}
+
+// spinnerRe is Claude Code's busy line: a glyph, a verb with "…", then the
+// counters in parentheses, e.g. "✻ Thinking… (12s · esc to interrupt)".
+var spinnerRe = regexp.MustCompile(`^\s*[^\s⏺⎿│>❯]\s+[^(]*…\s*\(.*esc to interrupt`)
+
+// inputBox finds Claude Code's input box at the bottom of the screen: a "❯"
+// (or "> ") prompt line between two horizontal rules. It returns the indexes
+// of the two rules, or -1, -1.
+func inputBox(lines []string) (top, bottom int) {
+	rule := func(l string) bool {
+		t := strings.TrimSpace(l)
+		return strings.HasPrefix(t, "──") || strings.HasPrefix(t, "╭─") || strings.HasPrefix(t, "╰─")
+	}
+	for i := len(lines) - 1; i > 0; i-- {
+		// Claude Code puts a no-break space after "❯" once there is a draft
+		t := strings.ReplaceAll(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(lines[i]), "│")), "\u00a0", " ")
+		if !(t == "❯" || t == ">" || strings.HasPrefix(t, "❯ ") || strings.HasPrefix(t, "> ")) || !rule(lines[i-1]) ||
+			optionRe.MatchString(lines[i]) { // "❯ 1. Yes" is a dialog's option, not the input
+			continue
+		}
+		for j := i + 1; j < len(lines) && j <= i+20; j++ { // a draft can span lines
+			if rule(lines[j]) {
+				return i - 1, j
+			}
+		}
+	}
+	return -1, -1
 }
 
 // Prompt is an open choice in Claude Code (permission request, question):

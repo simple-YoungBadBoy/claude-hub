@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -85,6 +86,10 @@ func Open(keyPath, subPath string) (*Pusher, error) {
 			return nil, err
 		}
 		p.key = k
+	} else if !errors.Is(err, os.ErrNotExist) {
+		// never replace an existing key we merely failed to read: that
+		// would silently break every subscribed device
+		return nil, fmt.Errorf("vapid key: %w", err)
 	} else {
 		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
@@ -97,7 +102,10 @@ func Open(keyPath, subPath string) (*Pusher, error) {
 		p.key = k
 	}
 	if b, err := os.ReadFile(subPath); err == nil {
-		json.Unmarshal(b, &p.subs)
+		if err := json.Unmarshal(b, &p.subs); err != nil {
+			log.Printf("webpush: %s unreadable, starting with no devices: %v", subPath, err)
+			os.Rename(subPath, subPath+".bad") // keep it for inspection, don't overwrite it
+		}
 	}
 	return p, nil
 }
@@ -127,12 +135,19 @@ func (p *Pusher) Has(endpoint string) bool {
 	return false
 }
 
-func (p *Pusher) save() {
-	b, _ := json.MarshalIndent(p.subs, "", "  ")
-	tmp := p.subPath + ".tmp"
-	if os.WriteFile(tmp, b, 0o600) == nil {
-		os.Rename(tmp, p.subPath)
+func (p *Pusher) save() error {
+	b, err := json.MarshalIndent(p.subs, "", "  ")
+	if err != nil {
+		return err
 	}
+	tmp := p.subPath + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return fmt.Errorf("保存订阅失败: %w", err)
+	}
+	if err := os.Rename(tmp, p.subPath); err != nil {
+		return fmt.Errorf("保存订阅失败: %w", err)
+	}
+	return nil
 }
 
 // Add stores a subscription (replacing one with the same endpoint).
@@ -159,8 +174,7 @@ func (p *Pusher) Add(s Subscription) error {
 	if len(p.subs) > 20 { // keep the newest devices
 		p.subs = p.subs[len(p.subs)-20:]
 	}
-	p.save()
-	return nil
+	return p.save()
 }
 
 // Remove forgets a subscription.
@@ -174,7 +188,9 @@ func (p *Pusher) Remove(endpoint string) {
 		}
 	}
 	p.subs = out
-	p.save()
+	if err := p.save(); err != nil {
+		log.Printf("webpush: %v", err)
+	}
 }
 
 // Message is the JSON the service worker turns into a notification.

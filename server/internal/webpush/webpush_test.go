@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -149,5 +150,33 @@ func TestAddRejectsOtherHosts(t *testing.T) {
 	s.Endpoint = "http://web.push.apple.com/x"
 	if p.Add(s) == nil {
 		t.Fatal("plain http accepted")
+	}
+}
+
+func TestOpenKeepsUnreadableKeyAndBadSubs(t *testing.T) {
+	dir := t.TempDir()
+	// a key path we can't read as a file must fail, not be replaced
+	keyDir := filepath.Join(dir, "vapid.pem")
+	if err := os.Mkdir(keyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(keyDir, filepath.Join(dir, "push.json")); err == nil {
+		t.Fatal("Open succeeded with an unreadable key")
+	}
+
+	// a corrupt subscription list is set aside, not silently overwritten
+	key, subs := filepath.Join(dir, "k.pem"), filepath.Join(dir, "subs.json")
+	if err := os.WriteFile(subs, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Open(key, subs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Count() != 0 {
+		t.Fatalf("Count = %d", p.Count())
+	}
+	if b, err := os.ReadFile(subs + ".bad"); err != nil || string(b) != "{not json" {
+		t.Fatalf("corrupt list not kept: %q %v", b, err)
 	}
 }

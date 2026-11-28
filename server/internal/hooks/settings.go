@@ -92,26 +92,45 @@ func strip(hooksRaw json.RawMessage) (map[string][]json.RawMessage, error) {
 	}
 	for ev, list := range byEvent {
 		for _, raw := range list {
-			var e entry
-			if json.Unmarshal(raw, &e) == nil && len(e.Hooks) > 0 {
-				keep := e.Hooks[:0]
-				for _, h := range e.Hooks {
-					if !ours(h.Command) {
-						keep = append(keep, h)
-					}
-				}
-				if len(keep) == 0 {
-					continue
-				}
-				if len(keep) != len(e.Hooks) {
-					e.Hooks = keep
-					raw, _ = json.Marshal(e)
-				}
+			if raw, keep := stripEntry(raw); keep {
+				out[ev] = append(out[ev], raw)
 			}
-			out[ev] = append(out[ev], raw)
 		}
 	}
 	return out, nil
+}
+
+// stripEntry removes our hooks from one matcher entry. Everything else in it
+// — the user's own hooks and any field we don't know (prompt, async, …) — is
+// passed through byte for byte. keep=false when nothing but ours was in it.
+func stripEntry(raw json.RawMessage) (_ json.RawMessage, keep bool) {
+	var e map[string]json.RawMessage
+	var hooks []json.RawMessage
+	if json.Unmarshal(raw, &e) != nil || json.Unmarshal(e["hooks"], &hooks) != nil || len(hooks) == 0 {
+		return raw, true
+	}
+	left := hooks[:0]
+	for _, h := range hooks {
+		var c struct {
+			Command string `json:"command"`
+		}
+		if json.Unmarshal(h, &c) == nil && ours(c.Command) {
+			continue
+		}
+		left = append(left, h)
+	}
+	switch len(left) {
+	case 0:
+		return nil, false
+	case len(hooks):
+		return raw, true
+	}
+	e["hooks"], _ = json.Marshal(left)
+	b, err := json.Marshal(e)
+	if err != nil {
+		return raw, true
+	}
+	return b, true
 }
 
 func save(path string, settings map[string]json.RawMessage) (backup string, err error) {

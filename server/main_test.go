@@ -2,7 +2,10 @@ package main
 
 import (
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestCheckOrigin(t *testing.T) {
@@ -30,5 +33,54 @@ func TestCheckOrigin(t *testing.T) {
 		if got := checkOrigin(r); got != c.ok {
 			t.Errorf("%s: got %v, want %v", c.name, got, c.ok)
 		}
+	}
+}
+
+func TestUploadExt(t *testing.T) {
+	for in, want := range map[string]string{
+		"a.PNG":               ".png",
+		"photo.jpeg":          ".jpeg",
+		"noext":               "",
+		"a.p ng x":            "", // a space would split the pasted path in two
+		"a.$(rm)":             "",
+		"a.verylongextension": "",
+		"report.tar.gz":       ".gz",
+	} {
+		if got := uploadExt(in); got != want {
+			t.Errorf("uploadExt(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestPruneUploads(t *testing.T) {
+	root := t.TempDir()
+	live := filepath.Join(root, "live")
+	gone := filepath.Join(root, "gone")
+	for _, d := range []string{live, gone} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	write := func(p string, mod time.Time) {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		os.Chtimes(p, mod, mod)
+	}
+	write(filepath.Join(live, "old.png"), old)
+	write(filepath.Join(live, "new.png"), time.Now())
+	write(filepath.Join(gone, "old.png"), old)
+
+	pruneUploads(root, 14*24*time.Hour)
+
+	if _, err := os.Stat(filepath.Join(live, "old.png")); !os.IsNotExist(err) {
+		t.Error("old upload kept")
+	}
+	if _, err := os.Stat(filepath.Join(live, "new.png")); err != nil {
+		t.Error("recent upload deleted:", err)
+	}
+	if _, err := os.Stat(gone); !os.IsNotExist(err) {
+		t.Error("emptied folder kept")
 	}
 }

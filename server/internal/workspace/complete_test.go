@@ -3,6 +3,7 @@ package workspace
 import (
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 )
 
@@ -71,4 +72,20 @@ func TestCommands(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("%+v", got)
 	}
+}
+
+func TestIndexSharedByConcurrentCallers(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "a", "b.txt"), "x")
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if got := CompleteFiles(dir, "b", 5); len(got) == 0 {
+				t.Error("no completion")
+			}
+		}()
+	}
+	wg.Wait()
 }

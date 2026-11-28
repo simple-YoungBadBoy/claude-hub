@@ -4,6 +4,7 @@ package tmux
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -48,9 +49,19 @@ func Command(args ...string) *exec.Cmd {
 	return cmd
 }
 
+// runTimeout bounds one tmux call: a wedged tmux server must not hang the
+// poller (which holds its lock) and every request queued behind it.
+const runTimeout = 8 * time.Second
+
 func run(args ...string) (string, error) {
-	cmd := Command(args...)
+	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
+	defer cancel()
+	if Socket != "" {
+		args = append([]string{"-L", Socket}, args...)
+	}
+	cmd := exec.CommandContext(ctx, "tmux", args...)
 	cmd.Env = Env()
+	cmd.WaitDelay = time.Second // don't wait on pipes a killed tmux left open
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
@@ -78,12 +89,20 @@ func Env() []string {
 
 // List returns all sessions, newest first.
 func List() ([]Session, error) {
+	list, _, err := listAll()
+	return list, err
+}
+
+// listAll is List plus the ids of every pane of every session (not just the
+// active ones that List reports).
+func listAll() ([]Session, map[string]bool, error) {
+	allPanes := map[string]bool{}
 	out, err := run("list-sessions", "-F", "#{session_name}\t#{session_created}\t#{session_attached}\t#{@claudehub}")
 	if err != nil {
 		if strings.Contains(err.Error(), "no server running") || strings.Contains(err.Error(), "No such file") {
-			return []Session{}, nil
+			return []Session{}, allPanes, nil
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	byName := map[string]*Session{}
 	var list []Session
@@ -103,6 +122,9 @@ func List() ([]Session, error) {
 	if err == nil {
 		for _, line := range strings.Split(strings.TrimSpace(panes), "\n") {
 			f := strings.Split(line, "\t")
+			if len(f) >= 6 {
+				allPanes[f[5]] = true
+			}
 			if len(f) < 6 || f[1] != "1" || f[2] != "1" {
 				continue
 			}
@@ -115,7 +137,7 @@ func List() ([]Session, error) {
 		}
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Created > list[j].Created })
-	return list, nil
+	return list, allPanes, nil
 }
 
 func isClaude(cmd string) bool {

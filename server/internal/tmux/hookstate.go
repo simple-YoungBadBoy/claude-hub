@@ -108,11 +108,12 @@ func (h *HookTracker) Apply(e HookEvent) {
 }
 
 // prune forgets panes that no longer exist (killed without SessionEnd).
-func (h *HookTracker) prune(alive map[string]bool) {
+// Panes heard from after listedAt may be newer than the listing: kept.
+func (h *HookTracker) prune(alive map[string]bool, listedAt time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for id := range h.panes {
-		if !alive[id] {
+	for id, p := range h.panes {
+		if !alive[id] && p.at.Before(listedAt) {
 			delete(h.panes, id)
 		}
 	}
@@ -139,6 +140,14 @@ func (h *HookTracker) resolve(pane, screen string) (status, detail string, ctx *
 	case st == "waiting" && screen == "working" && time.Since(p.at) > 3*time.Second:
 		p.state, p.detail = "working", ""
 		st = "working"
+	case st == "waiting" && screen == "idle":
+		// the dialog is gone without a hook saying so (dismissed with Esc,
+		// or the notification arrived after a quick approval)
+		p.stale++
+		if p.stale >= 3 && time.Since(p.at) > 5*time.Second {
+			p.state, p.detail, p.stale = "idle", "", 0
+			st = "idle"
+		}
 	case (st == "idle" || st == "error") && screen == "working":
 		st = "working" // a turn started before hooks were installed
 	default:

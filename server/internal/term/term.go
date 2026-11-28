@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
-	"os"
 	"sync"
 	"time"
 
@@ -21,8 +20,8 @@ import (
 type msg struct {
 	T string `json:"t"`
 	D string `json:"d"`
-	C uint16 `json:"c"`
-	R uint16 `json:"r"`
+	C int    `json:"c"`
+	R int    `json:"r"`
 }
 
 // MaxConns caps concurrent terminals (each is a `tmux attach` process).
@@ -30,6 +29,23 @@ const MaxConns = 24
 
 // writeWait bounds each write to the client; a stalled one is dropped.
 const writeWait = 10 * time.Second
+
+// pingEvery/pongWait detect a peer that vanished without closing (a laptop
+// that went to sleep): an idle terminal writes nothing, so without pings its
+// `tmux attach` and its slot would stay pinned until TCP gives up.
+const (
+	pingEvery = 25 * time.Second
+	pongWait  = 60 * time.Second
+)
+
+// Size bounds a client-reported terminal size: tmux resizes the shared window
+// to the latest client, so a bogus size must not reach it.
+func Size(cols, rows int) (uint16, uint16) {
+	if cols <= 0 || rows <= 0 {
+		return 120, 40
+	}
+	return uint16(min(max(cols, 10), 1000)), uint16(min(max(rows, 4), 500))
+}
 
 // ErrTooMany is returned by Acquire when MaxConns terminals are open.
 var ErrTooMany = errors.New("打开的终端太多了，先关掉几个标签页")
@@ -85,12 +101,10 @@ func CloseAll() {
 }
 
 // Serve attaches to session over ws until either side closes.
-func Serve(ws *websocket.Conn, session string, cols, rows uint16) {
+func Serve(ws *websocket.Conn, session string, c, r int) {
 	defer ws.Close()
+	cols, rows := Size(c, r)
 	ws.SetReadLimit(1 << 20) // input and resize messages are tiny
-	if cols == 0 || rows == 0 {
-		cols, rows = 120, 40
-	}
 	cmd := tmux.Command("attach-session", "-t", "="+session)
 	cmd.Env = append(cmd.Env, "TERM=xterm-256color", "COLORTERM=truecolor", "LANG=C.UTF-8")
 	f, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: cols, Rows: rows})
@@ -103,8 +117,7 @@ func Serve(ws *websocket.Conn, session string, cols, rows uint16) {
 		once.Do(func() {
 			f.Close()
 			if cmd.Process != nil {
-				cmd.Process.Signal(os.Interrupt)
-				cmd.Process.Kill()
+				cmd.Process.Kill() // only detaches this client; the session lives on
 			}
 		})
 	}
@@ -121,7 +134,30 @@ func Serve(ws *websocket.Conn, session string, cols, rows uint16) {
 		stops.Unlock()
 	}()
 
-	var wmu sync.Mutex
+	var wmu sync.Mutex // the pinger and the output pump both write
+	ws.SetReadDeadline(time.Now().Add(pongWait))
+	ws.SetPongHandler(func(string) error { return ws.SetReadDeadline(time.Now().Add(pongWait)) })
+	pingDone := make(chan struct{})
+	defer close(pingDone)
+	go func() {
+		t := time.NewTicker(pingEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-pingDone:
+				return
+			case <-t.C:
+				wmu.Lock()
+				err := ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeWait))
+				wmu.Unlock()
+				if err != nil {
+					stop()
+					ws.Close()
+					return
+				}
+			}
+		}
+	}()
 	go func() {
 		defer stop()
 		buf := make([]byte, 32*1024)
@@ -152,6 +188,7 @@ func Serve(ws *websocket.Conn, session string, cols, rows uint16) {
 		if err != nil {
 			return
 		}
+		ws.SetReadDeadline(time.Now().Add(pongWait))
 		var m msg
 		if json.Unmarshal(data, &m) != nil {
 			continue
@@ -163,7 +200,8 @@ func Serve(ws *websocket.Conn, session string, cols, rows uint16) {
 			}
 		case "r":
 			if m.C > 0 && m.R > 0 {
-				if err := pty.Setsize(f, &pty.Winsize{Cols: m.C, Rows: m.R}); err != nil {
+				c, r := Size(m.C, m.R)
+				if err := pty.Setsize(f, &pty.Winsize{Cols: c, Rows: r}); err != nil {
 					log.Printf("resize: %v", err)
 				}
 			}

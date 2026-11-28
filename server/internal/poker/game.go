@@ -127,12 +127,15 @@ func (t *Table) Chips() int {
 	return t.players[Human].Chips
 }
 
+// ErrInHand is Spend's answer while a hand is being played.
+var ErrInHand = errors.New("牌局进行中，打完这手再买")
+
 // Spend removes chips from the human (pet shop). Only between hands.
 func (t *Table) Spend(n int) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.inHand() {
-		return errors.New("牌局进行中，打完这手再买")
+		return ErrInHand
 	}
 	if t.players[Human].Chips < n {
 		return fmt.Errorf("筹码不够（需要 %d）", n)
@@ -174,7 +177,12 @@ func (t *Table) Relief() error {
 }
 
 func (t *Table) saveLocked() {
+	// mid-hand, what's in the pot is still ours: a restart drops the hand,
+	// so save the stack as if the bets were returned
 	t.saved.Chips = t.players[Human].Chips
+	if t.inHand() {
+		t.saved.Chips += t.players[Human].Total
+	}
 	if t.Persist != nil {
 		t.Persist(t.saved)
 	}
@@ -403,8 +411,9 @@ func (t *Table) finish(showdown bool) {
 			rem := slice - share*len(ws)
 			// odd chips go to the first winner left of the dealer
 			sort.Slice(ws, func(i, j int) bool {
-				di := (ws[i].ID - t.dealer + len(t.players)) % len(t.players)
-				dj := (ws[j].ID - t.dealer + len(t.players)) % len(t.players)
+				n := len(t.players) // seat dealer+1 is 0, the dealer comes last
+				di := (ws[i].ID - t.dealer - 1 + 2*n) % n
+				dj := (ws[j].ID - t.dealer - 1 + 2*n) % n
 				return di < dj
 			})
 			for i, w := range ws {

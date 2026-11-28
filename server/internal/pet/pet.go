@@ -283,12 +283,12 @@ func (p *Pet) Wear(id string) (State, error) {
 }
 
 func (p *Pet) Rename(name string) (State, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	r := []rune(name)
 	if len(r) == 0 || len(r) > 12 {
 		return p.s, errors.New("名字 1–12 个字")
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.s.Name = string(r)
 	return p.commit(), nil
 }

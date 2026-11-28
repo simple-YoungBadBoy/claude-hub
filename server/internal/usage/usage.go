@@ -187,6 +187,7 @@ func (s *Scanner) readFrom(path string, off int64, firstDay string) int64 {
 	sub := strings.Contains(path, string(filepath.Separator)+"subagents"+string(filepath.Separator))
 	var long bool // inside a line longer than maxLine
 	var buf []byte
+	lineStart := off // where the line being read began
 	for {
 		chunk, err := r.ReadSlice('\n')
 		if errors.Is(err, bufio.ErrBufferFull) {
@@ -199,8 +200,8 @@ func (s *Scanner) readFrom(path string, off int64, firstDay string) int64 {
 			off += int64(len(chunk))
 			continue
 		}
-		if err != nil { // EOF: partial line, re-read next time
-			return off
+		if err != nil { // EOF: partial line, re-read it from its start next time
+			return lineStart
 		}
 		off += int64(len(chunk))
 		line := chunk
@@ -211,6 +212,7 @@ func (s *Scanner) readFrom(path string, off int64, firstDay string) int64 {
 			s.line(line, sub, firstDay)
 		}
 		long, buf = false, nil
+		lineStart = off
 	}
 }
 

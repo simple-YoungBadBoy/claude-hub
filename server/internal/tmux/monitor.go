@@ -121,7 +121,8 @@ func (m *Monitor) Run(interval time.Duration) {
 func (m *Monitor) poll() {
 	m.pollMu.Lock()
 	defer m.pollMu.Unlock()
-	list, err := List()
+	started := time.Now()
+	list, panes, err := listAll()
 	if err != nil {
 		log.Printf("tmux list: %v", err)
 		return
@@ -139,10 +140,11 @@ func (m *Monitor) poll() {
 		if err != nil {
 			continue
 		}
-		s.Status = Status(scr)
+		screen := Status(scr)
+		s.Status = screen
 		prev, ok := m.status[s.Name]
 		if m.Hooks != nil {
-			if st, act, ctx, hooked := m.Hooks.resolve(s.PaneID, s.Status); hooked {
+			if st, act, ctx, hooked := m.Hooks.resolve(s.PaneID, screen); hooked {
 				s.Status, s.Activity, s.Context, s.Hooked = st, act, ctx, true
 			}
 		}
@@ -159,7 +161,14 @@ func (m *Monitor) poll() {
 		} else {
 			m.grace[s.Name] = 0
 		}
-		if s.Status == "waiting" {
+		if screen == "waiting" {
+			s.Prompt = ParsePrompt(scr)
+			// a choice on screen wins over hooks that still say "working":
+			// not every dialog fires a hook (e.g. a question to the user)
+			if s.Prompt != nil && s.Hooked && s.Status == "working" {
+				s.Status = "waiting"
+			}
+		} else if s.Status == "waiting" {
 			s.Prompt = ParsePrompt(scr)
 		}
 		if ok && prev != s.Status {
@@ -175,11 +184,9 @@ func (m *Monitor) poll() {
 		}
 	}
 	if m.Hooks != nil {
-		alive := map[string]bool{}
-		for _, s := range list {
-			alive[s.PaneID] = true
-		}
-		m.Hooks.prune(alive)
+		// every pane counts, not just the active one: a Claude pane in
+		// another window or split keeps its hook state
+		m.Hooks.prune(panes, started)
 	}
 	m.mu.Lock()
 	changed := !reflect.DeepEqual(list, m.sessions)

@@ -217,6 +217,11 @@ export default function Terminal({ session, info, visible, docked, onToast }: Pr
   const [answered, setAnswered] = useState("");
   const prompt = info?.status === "waiting" ? info.prompt : undefined;
   const promptKey = prompt ? JSON.stringify(prompt) : "";
+  // once the prompt is gone, forget the answer: the very same question asked
+  // again later must show its card again
+  useEffect(() => {
+    if (!promptKey) setAnswered("");
+  }, [promptKey]);
   const fileInput = useRef<HTMLInputElement>(null);
   const toastRef = useRef(onToast);
   toastRef.current = onToast;
@@ -344,7 +349,13 @@ export default function Terminal({ session, info, visible, docked, onToast }: Pr
 
     let stopped = false;
     let retry: number | undefined;
+    let delay = 1000; // backs off while the server refuses (session gone, too many terminals)
     const connect = () => {
+      if (document.hidden) {
+        // a background tab reconnects once it is looked at again
+        retry = window.setTimeout(connect, 1000);
+        return;
+      }
       try {
         fit.fit();
       } catch {
@@ -355,6 +366,7 @@ export default function Terminal({ session, info, visible, docked, onToast }: Pr
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;
       ws.onopen = () => {
+        delay = 1000;
         setConn("open");
         term.reset();
         send({ t: "r", c: term.cols, r: term.rows });
@@ -365,7 +377,9 @@ export default function Terminal({ session, info, visible, docked, onToast }: Pr
       };
       ws.onclose = () => {
         setConn("closed");
-        if (!stopped) retry = window.setTimeout(connect, 2000);
+        if (stopped) return;
+        retry = window.setTimeout(connect, delay);
+        delay = Math.min(delay * 2, 15000);
       };
     };
     connect();
@@ -678,7 +692,7 @@ export default function Terminal({ session, info, visible, docked, onToast }: Pr
       </div>
       <div className="term-main">
         <div className="term-box" ref={box} />
-        {insp && <Inspector session={session} status={info?.status ?? ""} tab={insp} file={inspFile} onTab={setInsp} onClose={() => setInsp(null)} />}
+        {insp && <Inspector session={session} status={info?.status ?? ""} active={visible} tab={insp} file={inspFile} onTab={setInsp} onClose={() => setInsp(null)} />}
       </div>
       {prompt && answered !== promptKey && (
         <div className="prompt-card">
@@ -779,7 +793,12 @@ export default function Terminal({ session, info, visible, docked, onToast }: Pr
               fitDraft(e.currentTarget);
               if (!composing.current) updateSugg(e.currentTarget);
             }}
-            onBlur={() => setSugg(null)}
+            onBlur={() => {
+              // drop a pending lookup too, or its answer reopens the list
+              clearTimeout(suggTimer.current);
+              suggSeq.current++;
+              setSugg(null);
+            }}
             onKeyDown={onDraftKey}
             onCompositionStart={() => (composing.current = true)}
             onCompositionEnd={(e) => {

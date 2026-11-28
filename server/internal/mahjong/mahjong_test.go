@@ -1,7 +1,7 @@
 package mahjong
 
 import (
-	"errors"
+	"claudehub/internal/poker"
 	"strings"
 	"sync"
 	"testing"
@@ -169,7 +169,7 @@ func (w *wallet) Spend(n int) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.busy {
-		return errors.New("busy")
+		return poker.ErrInHand
 	}
 	w.chips -= n
 	return nil
@@ -568,5 +568,61 @@ func TestNextDealerIsFirstWinner(t *testing.T) {
 		g.mu.Lock()
 		g.end() // abandon this round to start the next one
 		g.mu.Unlock()
+	}
+}
+
+func TestRestartMidRoundReturnsTheStake(t *testing.T) {
+	w := &wallet{chips: 2000}
+	var saved Saved
+	g := New(Saved{}, w)
+	g.BotDelay = func() time.Duration { return time.Hour }
+	g.Persist = func(v Saved) { saved = v }
+	if err := g.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Stake != Stake || w.Chips() != 2000-Stake {
+		t.Fatalf("stake not recorded: %+v chips %d", saved, w.Chips())
+	}
+	// the server restarts: the round is gone, the stake comes back once
+	for i := 0; i < 2; i++ {
+		g2 := New(saved, w)
+		g2.Persist = func(v Saved) { saved = v }
+		g2.Recover()
+	}
+	if w.Chips() != 2000 || saved.Stake != 0 {
+		t.Fatalf("after restart: chips %d, saved %+v", w.Chips(), saved)
+	}
+}
+
+func TestHandedOnKongIsNotRefundedAgain(t *testing.T) {
+	g := playing(t)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	c, d := g.players[2], g.players[3]
+	g.pays = nil
+	g.pay(c, d, 20, "刮风", true)
+	g.handedOn(d, 20)
+	for _, k := range g.pays {
+		if k.Kong {
+			t.Fatalf("kong money handed on by 呼叫转移 still refundable: %+v", k)
+		}
+	}
+}
+
+func TestNoEarthWinAfterADiscardWasWonOn(t *testing.T) {
+	g := playing(t)
+	g.mu.Lock()
+	p := g.players[(g.dealer+1)%4]
+	p.Que, p.Melds = 2, nil
+	p.hand = hand("123m 456m 789s 234s 55s")
+	p.drawn = tile("5s")
+	p.tossed = 1 // discarded once, and someone won on it: the pile is empty
+	p.Discards = nil
+	g.claimed = false
+	g.zimo(p)
+	name := p.HuName
+	g.mu.Unlock()
+	if strings.Contains(name, "地胡") {
+		t.Fatalf("地胡 after discarding: %q", name)
 	}
 }

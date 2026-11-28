@@ -6,7 +6,7 @@
 //
 // Screenshots land in e2e/out/ — look at them when the UI changed.
 import { spawn, execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, mkdirSync, writeFileSync, appendFileSync, existsSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, mkdirSync, writeFileSync, appendFileSync, existsSync, rmSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -168,10 +168,15 @@ try {
     "89504e470d0a1a0a0000000d4948445200000001000000010806000000" + "1f15c4890000000d49444154789c6360f8cfc0f01f0005000201" + "e5274fd50000000049454e44ae426082",
     "hex",
   );
-  await page.setInputFiles(".term-bar input[type=file]", { name: "shot.png", mimeType: "image/png", buffer: png });
+  // two photos with the same name at once, as the iPhone sends them
+  await page.setInputFiles(".term-bar input[type=file]", [
+    { name: "image.png", mimeType: "image/png", buffer: png },
+    { name: "image.png", mimeType: "image/png", buffer: png },
+  ]);
   await page.waitForSelector(".toast >> text=已插入");
   const uploads = join(data, "uploads", name);
   await until(() => screen(name).replace(/\s+/g, "").includes(uploads.replace(/\s+/g, "")), "upload path pasted");
+  assert(readdirSync(uploads).length === 2, `both photos stored: ${readdirSync(uploads)}`);
   await page.keyboard.press("Enter");
 
   log("working → idle is detected, pet and chips react");

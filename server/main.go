@@ -25,6 +25,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -66,6 +67,8 @@ type server struct {
 	usage   *usage.Scanner
 	push    *webpush.Pusher // nil if the VAPID key couldn't be set up
 	looked  atomic.Int64    // unix ms when an open page last said someone is looking
+	pushQ   chan func()     // push sends, one at a time so notifications arrive in order
+	dirsMu  sync.Mutex      // dirs.json read-modify-write
 	up      websocket.Upgrader
 }
 
@@ -96,7 +99,18 @@ func main() {
 	tmux.Socket = *socket
 
 	mime.AddExtensionType(".webmanifest", "application/manifest+json")
-	s := &server{dataDir: *data, command: *command, escMs: *escMs, hub: hub.New(), mon: tmux.NewMonitor()}
+	s := &server{dataDir: *data, command: *command, escMs: *escMs, hub: hub.New(), mon: tmux.NewMonitor(), pushQ: make(chan func(), 32)}
+	go func() {
+		for {
+			pruneUploads(filepath.Join(s.dataDir, "uploads"), uploadMaxAge)
+			time.Sleep(6 * time.Hour)
+		}
+	}()
+	go func() {
+		for f := range s.pushQ {
+			f()
+		}
+	}()
 	tmux.FastEscape(s.escMs)
 	s.up.CheckOrigin = checkOrigin
 	s.mon.Hooks = tmux.NewHookTracker()
@@ -120,6 +134,7 @@ func main() {
 	}
 	s.mahjong = mahjong.New(ms, s.table)
 	s.mahjong.Persist = func(v mahjong.Saved) { logErr(store.Save(s.path("mahjong.json"), v)) }
+	s.mahjong.Recover() // a round cut short by the last restart returns its stake
 	s.mahjong.OnChange = func(v mahjong.View) { s.hub.Publish("mahjong", v) }
 	if *mjBotMs >= 0 {
 		s.mahjong.BotDelay = func() time.Duration { return time.Duration(*mjBotMs) * time.Millisecond }
@@ -150,7 +165,11 @@ func main() {
 		case to == "error":
 			s.pet.Say("呜… " + name + " 出错了")
 		}
-		go s.pushTransition(name, from, to)
+		select {
+		case s.pushQ <- func() { s.pushTransition(name, from, to) }:
+		default:
+			log.Printf("push: queue full, dropped %s %s→%s", name, from, to)
+		}
 	}
 	s.mon.OnTick = s.pet.Tick
 	go s.mon.Run(2 * time.Second)
@@ -571,7 +590,7 @@ func (s *server) routes(mux *http.ServeMux) {
 		}
 		c, _ := strconv.Atoi(r.URL.Query().Get("c"))
 		rw, _ := strconv.Atoi(r.URL.Query().Get("r"))
-		term.Serve(ws, name, uint16(c), uint16(rw))
+		term.Serve(ws, name, c, rw)
 	})
 	mux.HandleFunc("GET /ws/events", s.events)
 	mux.HandleFunc("GET /api/usage", s.api(func(r *http.Request) (any, error) { return s.usage.Report(), nil }))
@@ -722,7 +741,11 @@ func (s *server) events(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer ws.Close()
-	ws.SetReadLimit(4 << 10) // clients send nothing but pongs
+	ws.SetReadLimit(4 << 10) // clients send nothing but pongs and "looking"
+	// pings alone never fail on a vanished peer (they just sit in the kernel
+	// buffer), so also require a pong: then a dead subscriber leaves in ~1 min
+	ws.SetReadDeadline(time.Now().Add(60 * time.Second))
+	ws.SetPongHandler(func(string) error { return ws.SetReadDeadline(time.Now().Add(60 * time.Second)) })
 	ch, cancel := s.hub.Subscribe()
 	defer cancel()
 	init, _ := json.Marshal(map[string]any{"type": "state", "data": s.state()})
@@ -739,6 +762,7 @@ func (s *server) events(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return
 			}
+			ws.SetReadDeadline(time.Now().Add(60 * time.Second))
 			if string(msg) == "looking" { // a visible, focused page
 				s.looked.Store(time.Now().UnixMilli())
 			}
@@ -829,14 +853,23 @@ func (s *server) upload(r *http.Request) (any, error) {
 	}
 	defer r.MultipartForm.RemoveAll()
 	var paths []string
-	for _, fh := range r.MultipartForm.File["file"] {
+	ok := false
+	defer func() { // all or nothing: never leave half a batch on disk
+		if !ok {
+			for _, p := range paths {
+				os.Remove(p)
+			}
+		}
+	}()
+	stamp := time.Now().Format("0102-150405.000")
+	for i, fh := range r.MultipartForm.File["file"] {
 		f, err := fh.Open()
 		if err != nil {
 			return nil, err
 		}
 		head := make([]byte, 512)
 		n, _ := io.ReadFull(f, head)
-		ext := strings.ToLower(filepath.Ext(fh.Filename))
+		ext := uploadExt(fh.Filename)
 		switch http.DetectContentType(head[:n]) {
 		case "image/png":
 			ext = ".png"
@@ -857,7 +890,8 @@ func (s *server) upload(r *http.Request) (any, error) {
 			f.Close()
 			return nil, err
 		}
-		dst := filepath.Join(dir, fmt.Sprintf("%s-%s%s", time.Now().Format("0102-150405.000"), base, ext))
+		// the index keeps names apart: iOS calls every photo image.jpeg
+		dst := filepath.Join(dir, fmt.Sprintf("%s-%d-%s%s", stamp, i+1, base, ext))
 		out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 		if err != nil {
 			f.Close()
@@ -877,7 +911,55 @@ func (s *server) upload(r *http.Request) (any, error) {
 	if err := tmux.Paste(name, strings.Join(paths, " ")+" "); err != nil {
 		return nil, err
 	}
+	ok = true
 	return map[string]any{"paths": paths}, nil
+}
+
+// uploadExt is a file's extension made safe to paste as part of a path:
+// lowercase letters and digits only, short, or none at all.
+func uploadExt(filename string) string {
+	ext := strings.ToLower(filepath.Ext(filename))
+	if len(ext) < 2 || len(ext) > 10 {
+		return ""
+	}
+	for _, c := range ext[1:] {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+			return ""
+		}
+	}
+	return ext
+}
+
+// uploadMaxAge is how long pasted files are kept. Claude reads an image when
+// the message is sent, so old ones are only clutter on the disk.
+const uploadMaxAge = 14 * 24 * time.Hour
+
+// pruneUploads deletes uploads older than maxAge and folders left empty
+// (closed sessions).
+func pruneUploads(root string, maxAge time.Duration) {
+	dirs, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, d := range dirs {
+		if !d.IsDir() {
+			continue
+		}
+		dir := filepath.Join(root, d.Name())
+		files, _ := os.ReadDir(dir)
+		left := len(files)
+		for _, f := range files {
+			if info, err := f.Info(); err == nil && info.Mode().IsRegular() && info.ModTime().Before(cutoff) {
+				if os.Remove(filepath.Join(dir, f.Name())) == nil {
+					left--
+				}
+			}
+		}
+		if left == 0 {
+			os.Remove(dir)
+		}
+	}
 }
 
 // ---- recent directories ----
@@ -894,6 +976,8 @@ func (s *server) rememberDir(dir string) {
 	if dir == "" {
 		return
 	}
+	s.dirsMu.Lock()
+	defer s.dirsMu.Unlock()
 	var dirs []string
 	store.Load(s.path("dirs.json"), &dirs)
 	out := []string{dir}
@@ -908,7 +992,9 @@ func (s *server) rememberDir(dir string) {
 // dirs suggests working directories: recent ones, then those of live sessions.
 func (s *server) dirs() []string {
 	var dirs []string
+	s.dirsMu.Lock()
 	store.Load(s.path("dirs.json"), &dirs)
+	s.dirsMu.Unlock()
 	seen := map[string]bool{}
 	var out []string
 	add := func(d string) {

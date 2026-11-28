@@ -6,6 +6,8 @@ import (
 	"math/rand"
 	"sync"
 	"time"
+
+	"claudehub/internal/poker"
 )
 
 const (
@@ -49,6 +51,7 @@ type Player struct {
 	drawn    Tile   // the tile just drawn, -1 if none
 	swap     []Tile // the three tiles handed in
 	kongGain int    // what the latest kong earned (呼叫转移 hands it on)
+	tossed   int    // tiles discarded this round, including ones won on
 }
 
 // Saved is what persists across restarts.
@@ -58,6 +61,7 @@ type Saved struct {
 	Net      int    `json:"net"`
 	BestFan  int    `json:"bestFan"`
 	BestName string `json:"bestName,omitempty"`
+	Stake    int    `json:"stake,omitempty"` // held from the wallet by the round in play
 }
 
 // Payment is one movement of chips, for the settlement sheet.
@@ -129,6 +133,21 @@ func New(saved Saved, w Wallet) *Game {
 	return g
 }
 
+// Recover returns the stake of a round cut short by a restart. Call it once
+// at startup, after Persist is set.
+func (g *Game) Recover() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.saved.Stake <= 0 || g.inRound() {
+		return
+	}
+	g.wallet.Earn(g.saved.Stake)
+	g.saved.Stake = 0
+	if g.Persist != nil {
+		g.Persist(g.saved)
+	}
+}
+
 func (g *Game) logf(format string, a ...any) {
 	g.log = append(g.log, fmt.Sprintf(format, a...))
 	if len(g.log) > 80 {
@@ -153,9 +172,18 @@ func (g *Game) Start() error {
 	}
 	stake := min(chips, Stake)
 	if err := g.wallet.Spend(stake); err != nil {
-		return errors.New("德州这手还没打完，打完再开麻将")
+		if errors.Is(err, poker.ErrInHand) {
+			return errors.New("德州这手还没打完，打完再开麻将")
+		}
+		return err
 	}
 	g.stake = stake
+	// a round isn't saved: if the server restarts mid-round, Recover gives
+	// the stake back instead of letting it vanish
+	g.saved.Stake = stake
+	if g.Persist != nil {
+		g.Persist(g.saved)
+	}
 	g.round++
 	if g.nextDealer >= 0 {
 		g.dealer = g.nextDealer
@@ -375,6 +403,7 @@ func (g *Game) doDiscard(p *Player, t Tile) error {
 	}
 	p.hand[t]--
 	p.drawn = -1
+	p.tossed++
 	p.Discards = append(p.Discards, t)
 	p.LastAction = "打 " + t.String()
 	g.discard, g.from, g.kongShot, g.afterKong = t, p.ID, g.afterKong, false
@@ -469,6 +498,7 @@ func (g *Game) settle(huers []int, gangBy, pengBy int) {
 			q := g.players[huers[0]]
 			paid := g.pay(d, q, d.kongGain, "呼叫转移", false)
 			g.logf("呼叫转移：%s 把杠钱 %d 转给 %s", d.Name, paid, q.Name)
+			g.handedOn(d, d.kongGain)
 			d.kongGain = 0
 		}
 		d.LastAction = "点炮"
@@ -573,6 +603,17 @@ func (g *Game) pay(from, to *Player, n int, why string, kong bool) int {
 	return n
 }
 
+// handedOn marks the payments of d's latest kong (worth gain) as no longer
+// kong money: after 呼叫转移 they are gone, so 退税 must not refund them again.
+func (g *Game) handedOn(d *Player, gain int) {
+	for i := len(g.pays) - 1; i >= 0 && gain > 0; i-- {
+		if k := &g.pays[i]; k.Kong && k.To == d.ID {
+			k.Kong = false
+			gain -= k.Amount
+		}
+	}
+}
+
 func (g *Game) others(p *Player) []*Player {
 	var out []*Player
 	for _, q := range g.players {
@@ -589,8 +630,10 @@ func (g *Game) zimo(p *Player) {
 	case g.claimed:
 	case p.ID == g.dealer && g.noDiscards():
 		x.Heaven = true // the dealer's first 14 tiles
-	case p.ID != g.dealer && len(p.Discards) == 0:
-		x.Earth = true // first own draw, nothing claimed yet
+	case p.ID != g.dealer && p.tossed == 0:
+		// first own draw, nothing claimed yet (Discards can't tell: a
+		// discard someone won on is taken off the pile)
+		x.Earth = true
 	}
 	t := p.drawn
 	p.drawn = -1
@@ -608,7 +651,7 @@ func (g *Game) zimo(p *Player) {
 
 func (g *Game) noDiscards() bool {
 	for _, q := range g.players {
-		if len(q.Discards) > 0 {
+		if q.tossed > 0 {
 			return false
 		}
 	}
@@ -766,6 +809,7 @@ func (g *Game) end() {
 	} else {
 		g.logf("本局你输 %d", -me.Net)
 	}
+	g.saved.Stake = 0
 	if g.Persist != nil {
 		g.Persist(g.saved)
 	}
