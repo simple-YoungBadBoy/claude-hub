@@ -324,7 +324,7 @@ export default function App() {
                 <button className="primary" onClick={() => setNewOpen({})}>
                   ＋ 新对话
                 </button>
-                <p className="muted small">图片：拖进终端、⌘V 粘贴截图，或点终端右上角 📎</p>
+                <p className="muted small">图片：拖进终端、⌘V 粘贴截图，或点终端右上角 📎。Mac 截图默认存成桌面文件，用 ⌃⌘⇧4 截到剪贴板就能直接 ⌘V</p>
               </div>
             )}
           </div>

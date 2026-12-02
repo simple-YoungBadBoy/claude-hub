@@ -113,6 +113,13 @@ function imageFiles(list: FileList | DataTransferItemList | null | undefined): F
   return out;
 }
 
+// What macOS puts on the clipboard for a file copied in Finder: just its name
+// (the webview doesn't get the file). Pasting that is almost never intended.
+const IMAGE_NAME = /^[^\n/]{1,200}\.(png|jpe?g|gif|webp|heic|tiff?)$/i;
+
+// The first paste of an image file name explains how to send it instead.
+const NAME_HINT = "剪贴板里只有文件名，图片本身传不过来：把文件拖进终端。截图用 ⌃⌘⇧4（或 ⌘⇧5 → 选项 → 存储到「剪贴板」），之后 ⌘V 就能直接发";
+
 // Recently sent composer texts: a per-device convenience, so browser storage.
 const HIST_KEY = "hub.sent";
 function loadHist(): string[] {
@@ -634,19 +641,40 @@ export default function Terminal({ session, info, visible, docked, onToast }: Pr
     }
   };
 
-  // ⌘V with an image on the clipboard → upload instead of pasting text
+  // ⌘V with an image on the clipboard → upload instead of pasting text.
+  // Not only in the terminal and the input bar: on the visible session, a
+  // paste anywhere that isn't another text field (the session list, the bar,
+  // nothing focused after switching back from another app) sends it too.
   useEffect(() => {
     const el = box.current!;
+    const wrap = el.closest(".term-wrap");
     const onPaste = (e: ClipboardEvent) => {
+      if (e.defaultPrevented) return;
+      const t = e.target as HTMLElement | null;
+      const inTerm = !!t && !!wrap?.contains(t);
+      if (!inTerm) {
+        if (!visible) return;
+        if (t?.closest("input, textarea, select, [contenteditable=true]")) return; // another field
+      }
       const files = imageFiles(e.clipboardData?.items).filter((f) => f.type.startsWith("image/") || f.size > 0);
       if (files.length) {
         e.preventDefault();
         e.stopPropagation();
         void sendFiles(files);
+        return;
+      }
+      const text = e.clipboardData?.getData("text/plain")?.trim() ?? "";
+      if (IMAGE_NAME.test(text)) {
+        e.preventDefault();
+        onToast(NAME_HINT, true);
       }
     };
     el.addEventListener("paste", onPaste, true);
-    return () => el.removeEventListener("paste", onPaste, true);
+    document.addEventListener("paste", onPaste);
+    return () => {
+      el.removeEventListener("paste", onPaste, true);
+      document.removeEventListener("paste", onPaste);
+    };
   });
 
   return (
@@ -676,7 +704,7 @@ export default function Terminal({ session, info, visible, docked, onToast }: Pr
         <button className={`ghost bar-toggle ${compose ? "on" : ""}`} title={compose ? "关掉输入栏，直接在终端里打字" : "打开输入栏（本地输入，不等回显，中文更顺）"} onClick={() => setCompose(!compose)}>
           ⌨ 输入栏
         </button>
-        <button className="ghost" title="发送图片/文件（也可直接拖进来或 ⌘V 粘贴截图）" onClick={() => fileInput.current?.click()} disabled={busy}>
+        <button className="ghost" title="发送图片/文件（也可直接拖进来，或截图到剪贴板后 ⌘V：⌃⌘⇧4）" onClick={() => fileInput.current?.click()} disabled={busy}>
           {busy ? "上传中…" : "📎 图片"}
         </button>
         <input
@@ -811,6 +839,9 @@ export default function Terminal({ session, info, visible, docked, onToast }: Pr
               if (files.length) {
                 e.preventDefault();
                 void sendFiles(files);
+              } else if (IMAGE_NAME.test(e.clipboardData.getData("text/plain").trim())) {
+                e.preventDefault();
+                onToast(NAME_HINT, true);
               }
             }}
           />

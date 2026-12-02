@@ -177,6 +177,25 @@ try {
   const uploads = join(data, "uploads", name);
   await until(() => screen(name).replace(/\s+/g, "").includes(uploads.replace(/\s+/g, "")), "upload path pasted");
   assert(readdirSync(uploads).length === 2, `both photos stored: ${readdirSync(uploads)}`);
+
+  log("⌘V of a screenshot uploads it even with nothing focused; a bare file name explains why it can't");
+  const pasteOnBody = (kind) =>
+    page.evaluate(
+      ([kind, hex]) => {
+        document.activeElement?.blur?.();
+        const dt = new DataTransfer();
+        if (kind === "image") dt.items.add(new File([new Uint8Array(hex.match(/../g).map((h) => parseInt(h, 16)))], "image.png", { type: "image/png" }));
+        else dt.setData("text/plain", "截屏2026-12-03 10.12.33.png");
+        document.body.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+      },
+      [kind, png.toString("hex")],
+    );
+  await page.locator(".toast").first().waitFor({ state: "detached", timeout: 10000 }).catch(() => {});
+  await pasteOnBody("image");
+  await until(() => readdirSync(uploads).length === 3, "pasted screenshot stored");
+  await pasteOnBody("name");
+  await page.waitForSelector(".toast >> text=只有文件名");
+  await bar.focus();
   await page.keyboard.press("Enter");
 
   log("working → idle is detected, pet and chips react");
