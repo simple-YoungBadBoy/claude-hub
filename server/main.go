@@ -113,6 +113,8 @@ func main() {
 	}()
 	tmux.FastEscape(s.escMs)
 	s.up.CheckOrigin = checkOrigin
+	// terminal output and state pushes shrink several times over the wire
+	s.up.EnableCompression = true
 	s.mon.Hooks = tmux.NewHookTracker()
 	s.usage = usage.New(usage.DefaultRoot())
 	if err := os.MkdirAll(s.dataDir, 0o700); err != nil {
@@ -319,16 +321,21 @@ func (s *server) api(fn func(r *http.Request) (any, error)) http.HandlerFunc {
 		v, err := fn(r)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
+		status := http.StatusOK
 		if err != nil {
 			log.Printf("%s %s: %v", r.Method, r.URL.Path, err)
-			w.WriteHeader(http.StatusBadRequest)
-			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-			return
-		}
-		if v == nil {
+			status = http.StatusBadRequest
+			v = map[string]string{"error": err.Error()}
+		} else if v == nil {
 			v = map[string]bool{"ok": true}
 		}
-		json.NewEncoder(w).Encode(v)
+		b, err := json.Marshal(v)
+		if err != nil {
+			log.Printf("%s %s: encode: %v", r.Method, r.URL.Path, err)
+			http.Error(w, `{"error":"encode failed"}`, http.StatusInternalServerError)
+			return
+		}
+		writeBody(w, r, status, append(b, '\n'))
 	}
 }
 
@@ -343,17 +350,7 @@ func decode(r *http.Request, v any) error {
 
 func (s *server) routes(mux *http.ServeMux) {
 	sub, _ := fs.Sub(webdist, "webdist")
-	static := http.FileServer(http.FS(sub))
-	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
-		// only vite's content-hashed bundles are immutable; icons and the
-		// manifest keep their names across releases
-		if strings.HasPrefix(r.URL.Path, "/assets/") {
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		} else {
-			w.Header().Set("Cache-Control", "no-cache")
-		}
-		static.ServeHTTP(w, r)
-	})
+	mux.Handle("GET /", newStaticFiles(sub))
 
 	mux.HandleFunc("POST /api/login", func(w http.ResponseWriter, r *http.Request) {
 		var body struct{ Token string }
@@ -755,6 +752,7 @@ func (s *server) events(w http.ResponseWriter, r *http.Request) {
 	}
 	// reader: detect close
 	done := make(chan struct{})
+	pong := make(chan struct{}, 1)
 	go func() {
 		defer close(done)
 		for {
@@ -763,8 +761,14 @@ func (s *server) events(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			ws.SetReadDeadline(time.Now().Add(60 * time.Second))
-			if string(msg) == "looking" { // a visible, focused page
+			switch string(msg) {
+			case "looking": // a visible, focused page
 				s.looked.Store(time.Now().UnixMilli())
+			case "ping": // the page checks the link is alive (after sleep, a network change)
+				select {
+				case pong <- struct{}{}:
+				default:
+				}
 			}
 		}
 	}()
@@ -777,6 +781,11 @@ func (s *server) events(w http.ResponseWriter, r *http.Request) {
 		case b, ok := <-ch:
 			ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if !ok || ws.WriteMessage(websocket.TextMessage, b) != nil {
+				return
+			}
+		case <-pong:
+			ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"pong"}`)) != nil {
 				return
 			}
 		case <-ping.C:

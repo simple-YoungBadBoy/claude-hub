@@ -1,14 +1,19 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
-import { WebglAddon } from "@xterm/addon-webgl";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
 import { api, upload, wsURL } from "../api";
 import type { Session } from "../types";
 import { getTheme, onTheme, type Theme } from "../theme";
 import { pathLinks } from "../termLinks";
-import Inspector, { type InspectTab } from "./Inspector";
+import { liveSocket, type LiveSocket } from "../livesock";
+import { getFontSize, loadDraft, onFontSize, saveDraft } from "../prefs";
+import { shrinkImage } from "../shrink";
+import type { InspectTab } from "./Inspector";
+
+// the inspector (and its markdown renderer) loads on first use
+const Inspector = lazy(() => import("./Inspector"));
 
 type Props = {
   session: string;
@@ -16,7 +21,10 @@ type Props = {
   visible: boolean;
   docked?: boolean; // shown beside another tab: don't steal the keyboard
   onToast: (msg: string, err?: boolean) => void;
+  onPalette?: () => void;
 };
+
+const STATUS: Record<string, string> = { working: "工作中", waiting: "等你确认", error: "出错", idle: "空闲" };
 
 const themes = {
   dark: {
@@ -191,14 +199,15 @@ type Sugg = { kind: "file" | "cmd"; start: number; end: number; items: SuggItem[
 // keys that go straight to Claude while the input bar is empty
 const PASS_EMPTY: Record<string, string> = { ArrowUp: "\x1b[A", ArrowDown: "\x1b[B", Tab: "\t" };
 
-export default function Terminal({ session, info, visible, docked, onToast }: Props) {
+export default function Terminal({ session, info, visible, docked, onToast, onPalette }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const termRef = useRef<XTerm | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
-  const wsRef = useRef<WebSocket | null>(null);
+  const sockRef = useRef<LiveSocket | null>(null);
   const [conn, setConn] = useState<"connecting" | "open" | "closed">("connecting");
+  const [rtt, setRtt] = useState<number | null>(null);
   const [dragging, setDragging] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<false | string>(false);
   const [copyLater, setCopyLater] = useState<string | null>(null);
   const [compose, setComposeState] = useState(barPref);
   // Uncontrolled on purpose: the hub pushes state often, and a controlled
@@ -230,6 +239,17 @@ export default function Terminal({ session, info, visible, docked, onToast }: Pr
     if (!promptKey) setAnswered("");
   }, [promptKey]);
   const fileInput = useRef<HTMLInputElement>(null);
+  // bring back what was typed but not sent (switching sessions, a reload, a crash)
+  useEffect(() => {
+    const box = draftRef.current;
+    if (!compose || !box || box.value) return;
+    const text = loadDraft(session);
+    if (!text) return;
+    box.value = text;
+    fitDraft(box);
+    setHasDraft(text.trim() !== "");
+  }, [compose, session]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const toastRef = useRef(onToast);
   toastRef.current = onToast;
   const [insp, setInsp] = useState<InspectTab | null>(null);
@@ -243,7 +263,7 @@ export default function Terminal({ session, info, visible, docked, onToast }: Pr
   useEffect(() => {
     const term = new XTerm({
       fontFamily: '"SF Mono", Menlo, "JetBrains Mono", Monaco, "PingFang SC", monospace',
-      fontSize: 13,
+      fontSize: getFontSize(),
       lineHeight: 1.15,
       cursorBlink: true,
       macOptionIsMeta: true,
@@ -259,23 +279,33 @@ export default function Terminal({ session, info, visible, docked, onToast }: Pr
     term.open(box.current!);
     // WebGL is fast on desktops; on phones (iOS Safari especially) it can
     // mis-scale or lose its context, and the DOM renderer is plenty there
+    // (loaded separately: phones never download it)
+    let disposed = false;
     if (!matchMedia("(pointer: coarse)").matches) {
-      try {
-        const gl = new WebglAddon();
-        gl.onContextLoss(() => gl.dispose());
-        term.loadAddon(gl);
-      } catch {
-        /* DOM renderer fallback */
-      }
+      import("@xterm/addon-webgl")
+        .then(({ WebglAddon }) => {
+          if (disposed) return;
+          const gl = new WebglAddon();
+          gl.onContextLoss(() => gl.dispose());
+          term.loadAddon(gl);
+        })
+        .catch(() => {
+          /* DOM renderer fallback */
+        });
     }
     termRef.current = term;
     fitRef.current = fit;
     const offTheme = onTheme((t) => (term.options = termTheme(t)));
+    const offFont = onFontSize((px) => {
+      term.options.fontSize = px;
+      try {
+        fit.fit();
+      } catch {
+        /* hidden */
+      }
+    });
 
-    const send = (o: object) => {
-      const ws = wsRef.current;
-      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(o));
-    };
+    const send = (o: object) => void sockRef.current?.send(JSON.stringify(o));
     // Shift+Enter → newline in Claude Code (sent as ESC CR, like iTerm's setup)
     term.attachCustomKeyEventHandler((e) => {
       if (e.type === "keydown" && e.key === "Enter" && e.shiftKey) {
@@ -354,50 +384,46 @@ export default function Terminal({ session, info, visible, docked, onToast }: Pr
     el.addEventListener("mouseup", onUp, true);
     term.onResize(({ cols, rows }) => send({ t: "r", c: cols, r: rows }));
 
-    let stopped = false;
-    let retry: number | undefined;
-    let delay = 1000; // backs off while the server refuses (session gone, too many terminals)
-    const connect = () => {
-      if (document.hidden) {
-        // a background tab reconnects once it is looked at again
-        retry = window.setTimeout(connect, 1000);
-        return;
-      }
-      try {
-        fit.fit();
-      } catch {
-        /* hidden */
-      }
-      setConn("connecting");
-      const ws = new WebSocket(wsURL(`/ws/term/${encodeURIComponent(session)}?c=${term.cols}&r=${term.rows}`));
-      ws.binaryType = "arraybuffer";
-      wsRef.current = ws;
-      ws.onopen = () => {
-        delay = 1000;
-        setConn("open");
+    // Reconnects with backoff while the server refuses (session gone, too
+    // many terminals), at once when the page wakes up; a background tab
+    // reconnects once it is looked at again.
+    sockRef.current = liveSocket({
+      url: () => {
+        try {
+          fit.fit();
+        } catch {
+          /* hidden */
+        }
+        setConn("connecting");
+        return wsURL(`/ws/term/${encodeURIComponent(session)}?c=${term.cols}&r=${term.rows}`);
+      },
+      binary: true,
+      ping: '{"t":"p"}',
+      isPong: (d) => d === '{"t":"pong"}',
+      canConnect: () => !document.hidden,
+      onOpen: () => {
         term.reset();
         send({ t: "r", c: term.cols, r: term.rows });
-      };
-      ws.onmessage = (e) => {
+      },
+      onMessage: (e) => {
         if (typeof e.data === "string") return; // control message
         term.write(new Uint8Array(e.data));
-      };
-      ws.onclose = () => {
-        setConn("closed");
-        if (stopped) return;
-        retry = window.setTimeout(connect, delay);
-        delay = Math.min(delay * 2, 15000);
-      };
-    };
-    connect();
+      },
+      onState: (up) => {
+        setConn(up ? "open" : "closed");
+        if (!up) setRtt(null);
+      },
+      onRtt: setRtt,
+    });
     return () => {
-      stopped = true;
-      clearTimeout(retry);
       clearTimeout(hideLater);
       el.removeEventListener("mousedown", onDown, true);
       el.removeEventListener("mouseup", onUp, true);
-      wsRef.current?.close();
+      disposed = true;
+      sockRef.current?.close();
+      sockRef.current = null;
       offTheme();
+      offFont();
       term.dispose();
     };
   }, [session]);
@@ -424,10 +450,7 @@ export default function Terminal({ session, info, visible, docked, onToast }: Pr
     };
   }, [visible, docked]);
 
-  const sendInput = (d: string) => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: "i", d }));
-  };
+  const sendInput = (d: string) => void sockRef.current?.send(JSON.stringify({ t: "i", d }));
   // Where typing goes: the input bar when it's open (on phones only after a
   // tap, so the soft keyboard doesn't cover the screen), else the terminal.
   const focusInput = () => {
@@ -452,6 +475,7 @@ export default function Terminal({ session, info, visible, docked, onToast }: Pr
     const text = (box?.value ?? "").replace(/\s+$/, "");
     if (!box || !text) return;
     saveHist(text);
+    saveDraft(session, "");
     clearDraft(box);
     fitDraft(box);
     setHasDraft(false);
@@ -610,6 +634,7 @@ export default function Terminal({ session, info, visible, docked, onToast }: Pr
       /* unsupported */
     }
     if (!ok || box.value !== text) box.value = text;
+    saveDraft(session, box.value);
     fitDraft(box);
     setHasDraft(text.trim() !== "");
   };
@@ -629,9 +654,10 @@ export default function Terminal({ session, info, visible, docked, onToast }: Pr
 
   const sendFiles = async (files: File[]) => {
     if (!files.length) return;
-    setBusy(true);
+    setBusy("处理中…");
     try {
-      const paths = await upload(session, files);
+      const small = await Promise.all(files.map(shrinkImage));
+      const paths = await upload(session, small, (p) => setBusy(`上传 ${Math.round(p * 100)}%`));
       onToast(`已插入 ${paths.length} 个文件，补充说明后回车发送`);
     } catch (e) {
       onToast(`上传失败：${(e as Error).message}`, true);
@@ -695,17 +721,25 @@ export default function Terminal({ session, info, visible, docked, onToast }: Pr
       }}
     >
       <div className="term-bar">
-        <span className={`conn conn-${conn}`} />
-        <span className="term-title">{session}</span>
+        <span className={`conn conn-${conn}`} title={conn === "open" ? "已连接" : conn === "connecting" ? "连接中" : "断开，重连中"} />
+        <button className="term-title" title="切换会话（⌘K）" onClick={onPalette}>
+          {session} <span className="caret">▾</span>
+        </button>
+        {info?.claude && info.status && info.status !== "idle" && <span className={`status-pill st-${info.status}`}>{STATUS[info.status]}</span>}
         <span className="spacer" />
+        {rtt !== null && (
+          <span className={`rtt ${rtt > 400 ? "slow" : rtt > 150 ? "mid" : ""}`} title="到服务器的往返延迟">
+            {rtt}ms
+          </span>
+        )}
         <button className={`ghost insp-toggle ${insp ? "on" : ""}`} title="对话记录、git 改动、文件（只读）" onClick={() => setInsp(insp ? null : "chat")}>
           📖 查看
         </button>
         <button className={`ghost bar-toggle ${compose ? "on" : ""}`} title={compose ? "关掉输入栏，直接在终端里打字" : "打开输入栏（本地输入，不等回显，中文更顺）"} onClick={() => setCompose(!compose)}>
           ⌨ 输入栏
         </button>
-        <button className="ghost" title="发送图片/文件（也可直接拖进来，或截图到剪贴板后 ⌘V：⌃⌘⇧4）" onClick={() => fileInput.current?.click()} disabled={busy}>
-          {busy ? "上传中…" : "📎 图片"}
+        <button className="ghost" title="发送图片/文件（也可直接拖进来，或截图到剪贴板后 ⌘V：⌃⌘⇧4）" onClick={() => fileInput.current?.click()} disabled={!!busy}>
+          {busy || "📎 图片"}
         </button>
         <input
           ref={fileInput}
@@ -720,7 +754,11 @@ export default function Terminal({ session, info, visible, docked, onToast }: Pr
       </div>
       <div className="term-main">
         <div className="term-box" ref={box} />
-        {insp && <Inspector session={session} status={info?.status ?? ""} active={visible} tab={insp} file={inspFile} onTab={setInsp} onClose={() => setInsp(null)} />}
+        {insp && (
+          <Suspense fallback={<div className="inspector insp-loading">加载中…</div>}>
+            <Inspector session={session} status={info?.status ?? ""} active={visible} tab={insp} file={inspFile} onTab={setInsp} onClose={() => setInsp(null)} />
+          </Suspense>
+        )}
       </div>
       {prompt && answered !== promptKey && (
         <div className="prompt-card">
@@ -818,6 +856,7 @@ export default function Terminal({ session, info, visible, docked, onToast }: Pr
             title={coarse ? undefined : "回车发送，Shift+回车换行 · 输入框空着时 ↑↓ Tab 回车直接给终端 · Esc 打断 Claude · ⌘1–9 切换会话"}
             onInput={(e) => {
               setHasDraft(e.currentTarget.value.trim() !== "");
+              saveDraft(session, e.currentTarget.value); // cheap: a few KB at most
               fitDraft(e.currentTarget);
               if (!composing.current) updateSugg(e.currentTarget);
             }}
@@ -887,7 +926,12 @@ export default function Terminal({ session, info, visible, docked, onToast }: Pr
           📋 Claude 复制了 {copyLater.length} 个字符 · 点这里复制到本机
         </button>
       )}
-      {conn === "closed" && <div className="term-overlay">连接断开，正在重连…</div>}
+      {conn === "closed" && (
+        <div className="term-overlay">
+          <span>连接断开，正在重连…</span>
+          <button onClick={() => sockRef.current?.retry()}>立即重连</button>
+        </div>
+      )}
     </div>
   );
 }

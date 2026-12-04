@@ -1,3 +1,5 @@
+import { liveSocket } from "./livesock";
+
 export class Unauthorized extends Error {}
 
 // Called when the server stops accepting our cookie (token changed, cookie
@@ -39,27 +41,43 @@ export async function api<T = unknown>(path: string, body?: unknown, method?: st
   return result<T>(res, path);
 }
 
-export async function upload(session: string, files: File[]): Promise<string[]> {
+/**
+ * Uploads files with progress (0–1). Gives up when nothing moves for 30 s,
+ * not after a fixed time: a big photo on a slow link may take minutes.
+ */
+export function upload(session: string, files: File[], onProgress?: (p: number) => void): Promise<string[]> {
   const fd = new FormData();
   for (const f of files) fd.append("file", f, f.name || "image.png");
-  // like api(): a stalled upload must end in an error, not hang forever
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), 60000);
-  let res: Response;
-  try {
-    res = await fetch(`/api/upload/${encodeURIComponent(session)}`, {
-      method: "POST",
-      headers: { "X-Hub": "1" },
-      body: fd,
-      credentials: "same-origin",
-      signal: ctl.signal,
-    });
-  } catch (e) {
-    throw new Error(ctl.signal.aborted ? "上传超时，服务器可能正在重启，稍后再试" : `连不上服务器（${(e as Error).message}），稍后再试`);
-  } finally {
-    clearTimeout(timer);
-  }
-  return (await result<{ paths: string[] }>(res, "/api/upload")).paths;
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let stall: number | undefined;
+    const kick = () => {
+      clearTimeout(stall);
+      stall = window.setTimeout(() => xhr.abort(), 30000);
+    };
+    xhr.open("POST", `/api/upload/${encodeURIComponent(session)}`);
+    xhr.setRequestHeader("X-Hub", "1");
+    xhr.withCredentials = true;
+    xhr.upload.onprogress = (e) => {
+      kick();
+      if (e.lengthComputable && e.total > 0) onProgress?.(e.loaded / e.total);
+    };
+    xhr.onabort = () => {
+      clearTimeout(stall);
+      reject(new Error("上传卡住了，网络可能断了，稍后再试"));
+    };
+    xhr.onerror = () => {
+      clearTimeout(stall);
+      reject(new Error("连不上服务器，稍后再试"));
+    };
+    xhr.onload = () => {
+      clearTimeout(stall);
+      const res = new Response(xhr.responseText, { status: xhr.status, headers: { "Content-Type": "application/json" } });
+      result<{ paths: string[] }>(res, "/api/upload").then((r) => resolve(r.paths), reject);
+    };
+    kick();
+    xhr.send(fd);
+  });
 }
 
 export function wsURL(path: string) {
@@ -68,54 +86,44 @@ export function wsURL(path: string) {
 
 type Handler = (type: string, data: any) => void;
 
-/** Keeps /ws/events open, reconnecting with backoff. */
-export function connectEvents(onMsg: Handler, onConn: (up: boolean) => void) {
-  let ws: WebSocket | null = null;
-  let stopped = false;
-  let delay = 500;
-  let fails = 0;
-  let timer: number | undefined;
-  const open = () => {
-    ws = new WebSocket(wsURL("/ws/events"));
-    ws.onopen = () => {
-      delay = 500;
-      fails = 0;
-      onConn(true);
-      looking();
-    };
-    ws.onmessage = (e) => {
+/** Keeps /ws/events open: reconnects at once on wake, notices a dead link. */
+export function connectEvents(onMsg: Handler, onConn: (up: boolean) => void, onRtt?: (ms: number) => void) {
+  // Tell the server someone is looking at this page, so it doesn't also
+  // push the same event to the phone's lock screen.
+  const looking = () => {
+    if (document.visibilityState === "visible" && document.hasFocus()) sock.send("looking");
+  };
+  const sock = liveSocket({
+    url: () => wsURL("/ws/events"),
+    ping: "ping",
+    isPong: (d) => d === '{"type":"pong"}',
+    onOpen: () => looking(),
+    onMessage: (e) => {
       try {
         const m = JSON.parse(e.data);
         onMsg(m.type, m.data);
       } catch {
         /* ignore */
       }
-    };
-    ws.onclose = () => {
-      onConn(false);
-      if (stopped) return;
-      // a websocket can't tell why it was refused: after a few failures ask
-      // over HTTP, which calls onUnauthorized if we were logged out
-      if (++fails % 3 === 0) api("/api/state").catch(() => {});
-      timer = window.setTimeout(open, delay);
-      delay = Math.min(delay * 2, 8000);
-    };
-  };
-  // Tell the server someone is looking at this page, so it doesn't also
-  // push the same event to the phone's lock screen.
-  const looking = () => {
-    if (ws?.readyState === WebSocket.OPEN && document.visibilityState === "visible" && document.hasFocus()) ws.send("looking");
-  };
+    },
+    onState: onConn,
+    onRtt,
+    // a websocket can't tell why it was refused: after a few failures ask
+    // over HTTP, which calls onUnauthorized if we were logged out
+    onFail: (n) => {
+      if (n % 3 === 0) api("/api/state").catch(() => {});
+    },
+  });
   const beat = window.setInterval(looking, 20000);
   window.addEventListener("focus", looking);
   document.addEventListener("visibilitychange", looking);
-  open();
-  return () => {
-    stopped = true;
-    clearTimeout(timer);
-    clearInterval(beat);
-    window.removeEventListener("focus", looking);
-    document.removeEventListener("visibilitychange", looking);
-    ws?.close();
+  return {
+    retry: sock.retry,
+    close: () => {
+      clearInterval(beat);
+      window.removeEventListener("focus", looking);
+      document.removeEventListener("visibilitychange", looking);
+      sock.close();
+    },
   };
 }

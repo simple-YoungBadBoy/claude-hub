@@ -13,6 +13,8 @@ English · [简体中文](README.zh-CN.md)
 - **Sessions**: every tmux session running `claude`, with live status (working / waiting for you / idle). "New chat" opens a new tmux session.
 - **Terminal**: full xterm.js terminal attached to the session; Shift+Enter for newlines.
 - **Images**: drag in, ⌘V a screenshot, or 📎 — the file is uploaded to the server and pasted into Claude as `[Image #N]`.
+- **Keyboard**: ⌘K command palette (jump to any session, new chat, pages), ⌘1–9 sessions, ⌘B hide the list, ⌘= / ⌘- terminal font. Unsent input is kept per session.
+- **Built for a remote link**: opens instantly with the last state, reconnects the moment the laptop wakes or the network changes, shows the round-trip time, compresses everything, and shrinks big photos before uploading.
 - **Notifications** when Claude finishes or needs your confirmation.
 - **Optional Claude Code hooks** for exact status (thinking / running a tool / waiting for permission / error) and each conversation's context usage.
 - **Usage**: today's Claude Code tokens on the server (input / output / cache) by model and project, plus the last 7 days. Token counts only, no cost estimate.

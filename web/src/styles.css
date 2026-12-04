@@ -605,3 +605,62 @@ button.past-more { align-self: flex-start; font-size: 12px; }
 .sl-sessions .sl-mini { width: 35%; }
 .new-mem { font-size: 12px; }
 .hist button.armed b, .hist button.armed .muted { color: var(--red); }
+
+/* ---- command palette (⌘K) ---- */
+.pal-bg { position: fixed; inset: 0; z-index: 40; background: #0007; display: flex; justify-content: center; align-items: flex-start; padding-top: min(14vh, 120px); animation: fade .12s ease-out; }
+.pal { width: min(620px, calc(100vw - 24px)); max-height: min(70vh, 560px); display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 24px 70px #000a; overflow: hidden; animation: pop-in .14s ease-out; }
+.pal-input { border: 0; border-bottom: 1px solid var(--line); border-radius: 0; padding: 14px 16px; font-size: 15px; background: transparent; }
+.pal-input:focus { border-color: var(--line); }
+.pal-list { flex: 1; overflow-y: auto; padding: 6px; }
+.pal-group { font-size: 11px; color: var(--muted); padding: 8px 10px 3px; font-weight: 600; letter-spacing: .03em; }
+.pal-item { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; border: 0; background: none; padding: 7px 10px; border-radius: 7px; }
+.pal-item:hover:not(:disabled) { background: none; }
+.pal-item.on, .pal-item.on:hover:not(:disabled) { background: var(--active-bg); box-shadow: inset 2px 0 0 var(--accent); }
+.pal-icon { width: 20px; text-align: center; flex-shrink: 0; }
+.pal-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.pal-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 550; }
+.pal-sub { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pal-item kbd { flex-shrink: 0; }
+.pal-empty { color: var(--muted); padding: 18px; text-align: center; }
+.pal-foot { display: flex; gap: 14px; padding: 7px 14px; border-top: 1px solid var(--line); font-size: 11px; color: var(--muted); }
+.pal-open { display: flex; align-items: center; justify-content: space-between; margin: 0 12px 8px; padding: 6px 10px; font-size: 12px; color: var(--muted); background: var(--bg); }
+.pal-open kbd { margin: 0; }
+@keyframes fade { from { opacity: 0; } }
+@keyframes pop-in { from { opacity: 0; transform: translateY(-6px) scale(.98); } }
+
+/* ---- connection ---- */
+.offline-bar { display: flex; align-items: center; gap: 10px; padding: 6px 12px; background: var(--danger-bg); border-bottom: 1px solid var(--danger-line); font-size: 12.5px; animation: fade .2s; }
+.offline-bar span { flex: 1; }
+.offline-bar button { padding: 3px 10px; font-size: 12px; }
+.term-overlay { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; }
+.term-overlay button { pointer-events: auto; font-size: 13px; }
+.rtt { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.rtt.mid { color: var(--yellow); }
+.rtt.slow { color: var(--red); }
+
+/* ---- terminal bar ---- */
+button.term-title { border: 0; background: none; padding: 2px 6px; margin-left: -4px; font-weight: 600; font-size: 12.5px; border-radius: 6px; max-width: 40vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.term-title:hover:not(:disabled) { background: var(--panel2); }
+.term-title .caret { font-size: 9px; opacity: .5; margin-left: 2px; }
+.status-pill { font-size: 11px; padding: 1px 8px; border-radius: 99px; background: var(--panel2); color: var(--muted); white-space: nowrap; }
+.status-pill.st-working { color: var(--accent2); }
+.status-pill.st-waiting { background: var(--yellow); color: #1a1408; font-weight: 600; animation: soft-blink 1.4s ease-in-out infinite; }
+@keyframes soft-blink { 50% { opacity: .6; } }
+.status-pill.st-error { background: var(--danger-bg); color: var(--red); }
+.page-loading { flex: 1; }
+.insp-loading { display: grid; place-items: center; color: var(--muted); }
+
+/* ---- collapsible sidebar (⌘B) ---- */
+.side-btn { margin-left: 2px; font-size: 15px; padding: 0 4px; -webkit-app-region: no-drag; }
+.side-show { font-size: 15px; padding: 4px 10px; }
+@media (min-width: 701px) {
+  .app.side-hidden .sidebar { display: none; }
+}
+@media (max-width: 700px) {
+  .pal-open, .side-btn, .side-show { display: none !important; }
+  .pal-bg { padding-top: calc(env(safe-area-inset-top) + 10px); }
+  .pal { max-height: 60vh; }
+  .pal-input { font-size: 16px; }
+  .pal-item { padding: 10px; }
+  button.term-title { max-width: 46vw; font-size: 14px; }
+}

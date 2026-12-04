@@ -195,8 +195,110 @@ try {
   await until(() => readdirSync(uploads).length === 3, "pasted screenshot stored");
   await pasteOnBody("name");
   await page.waitForSelector(".toast >> text=只有文件名");
+
+  log("a big photo is shrunk to 2000px before it is uploaded");
+  await page.evaluate(async () => {
+    document.activeElement?.blur?.();
+    const c = document.createElement("canvas");
+    c.width = 3200;
+    c.height = 1600;
+    const g = c.getContext("2d");
+    for (let i = 0; i < 6000; i++) {
+      g.fillStyle = `hsl(${(i * 37) % 360} 70% ${30 + (i % 40)}%)`;
+      g.fillRect((i * 53) % 3200, (i * 97) % 1600, 40, 30);
+    }
+    const blob = await new Promise((r) => c.toBlob(r, "image/jpeg", 0.98));
+    if (blob.size < 400 * 1024) throw new Error(`test photo too small: ${blob.size}`);
+    const dt = new DataTransfer();
+    dt.items.add(new File([blob], "photo.jpg", { type: "image/jpeg" }));
+    document.body.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+  });
+  await until(() => readdirSync(uploads).length === 4, "shrunk photo stored");
+  const jpgWidth = (b) => {
+    for (let i = 2; i < b.length - 9; ) {
+      if (b[i] !== 0xff) return 0;
+      const m = b[i + 1];
+      if (m >= 0xc0 && m <= 0xc3) return [b.readUInt16BE(i + 7), b.readUInt16BE(i + 5)];
+      i += 2 + b.readUInt16BE(i + 2);
+    }
+    return 0;
+  };
+  const photo = readdirSync(uploads).find((f) => f.endsWith(".jpg"));
+  assert(photo, `photo stored as .jpg: ${readdirSync(uploads)}`);
+  const dims = jpgWidth(readFileSync(join(uploads, photo)));
+  assert(dims && dims[0] === 2000 && dims[1] === 1000, `photo shrunk to 2000×1000: ${dims}`);
   await bar.focus();
   await page.keyboard.press("Enter");
+
+  log("remote speed: bundles and big answers are gzipped; the terminal shows its latency");
+  const html = await (await fetch(base + "/")).text();
+  const js = html.match(/\/assets\/index-[^"]+\.js/)[0];
+  const jsRes = await fetch(base + js, { headers: { "Accept-Encoding": "gzip" } });
+  assert(jsRes.headers.get("content-encoding") === "gzip", `bundle gzipped: ${jsRes.headers.get("content-encoding")}`);
+  assert(/immutable/.test(jsRes.headers.get("cache-control")), "bundle cached for good");
+  const etag = (await fetch(base + "/")).headers.get("etag");
+  assert((await fetch(base + "/", { headers: { "If-None-Match": etag } })).status === 304, "index.html revalidates with 304");
+  const stRes = await fetch(base + "/api/state", { headers: { Authorization: `Bearer ${token}`, "Accept-Encoding": "gzip" } });
+  assert(stRes.headers.get("content-encoding") === "gzip", "state JSON gzipped");
+  await page.waitForSelector(".term-bar .rtt", { timeout: 10000 });
+  assert(/^\d+ms$/.test(await page.locator(".term-bar .rtt").first().innerText()), "latency in ms");
+
+  const isMac = await page.evaluate(() => /Mac|iPhone|iPad/.test(navigator.platform));
+  const mod = isMac ? "Meta" : "Control";
+  log("⌘K palette: jump to a page, then back to a session by typing part of its name");
+  await page.keyboard.press(isMac ? "Meta+k" : "Control+Shift+K");
+  await page.waitForSelector(".pal-input:focus");
+  await page.waitForSelector(`.pal-item.on:has-text("${name}")`); // sessions first
+  await page.keyboard.type("用量");
+  await page.waitForSelector('.pal-item.on:has-text("打开用量")');
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(".pal", { state: "detached" });
+  await page.waitForSelector(".tabs button.on:has-text('用量')");
+  await page.click(".pal-open");
+  await page.waitForSelector(".pal-input:focus");
+  await page.keyboard.type("e2e测");
+  await page.waitForSelector(`.pal-item.on:has-text("${name}")`);
+  await page.screenshot({ path: join(out, "7-palette.png") });
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(".tabs button.on:has-text('对话')");
+  await page.waitForSelector(`.session.active >> text=${name}`);
+  await page.keyboard.press(isMac ? "Meta+k" : "Control+Shift+K");
+  await page.waitForSelector(".pal-input:focus");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(".pal", { state: "detached" });
+
+  log("⌘= / ⌘0 size the terminal font; ⌘B hides and shows the session list");
+  await page.click(".term-box");
+  await page.keyboard.press(`${mod}+Equal`);
+  await page.waitForSelector(".toast >> text=终端字号 14px");
+  assert((await page.evaluate(() => localStorage.getItem("hub.fontSize"))) === "14", "font size kept");
+  await page.keyboard.press(`${mod}+Digit0`);
+  await until(async () => (await page.evaluate(() => localStorage.getItem("hub.fontSize"))) === "13", "font size reset");
+  await page.keyboard.press(isMac ? "Meta+b" : "Control+Shift+B");
+  await page.waitForSelector(".sidebar", { state: "hidden" });
+  await page.click(".side-show");
+  await page.waitForSelector(".sidebar", { state: "visible" });
+
+  log("an unsent draft survives a reload");
+  await bar.click();
+  await page.keyboard.type("草稿 keep me");
+  await page.reload();
+  await page.waitForSelector(".composer textarea");
+  await until(async () => (await page.locator(".composer textarea").inputValue()) === "草稿 keep me", "draft restored");
+  await page.locator(".composer textarea").fill("");
+  assert((await page.evaluate((n) => localStorage.getItem("hub.draft." + n), name)) === null, "emptied draft forgotten");
+  await until(async () => (await page.locator(".conn-open").count()) > 0, "terminal back after reload");
+
+  log("launch while the server can't be reached: last state shows at once, with a reconnect bar");
+  await page.waitForTimeout(2500); // the state is saved 2 s after it changes
+  const coldCtx = await browser.newContext({ viewport: { width: 1280, height: 800 }, storageState: await page.context().storageState() });
+  const cold = await coldCtx.newPage();
+  await cold.route("**/api/state", () => {}); // never answers
+  await cold.routeWebSocket(/\/ws\//, () => {}); // nothing gets through
+  await cold.goto(base);
+  await cold.waitForSelector(`.session:has-text("${name}")`, { timeout: 5000 });
+  await cold.waitForSelector(".offline-bar:has-text('正在重连')", { timeout: 5000 });
+  await coldCtx.close();
 
   log("working → idle is detected, pet and chips react");
   const before = await api("/api/state");
@@ -233,6 +335,8 @@ try {
   await page.waitForSelector(`.session:has-text("${name}") .dot.waiting`, { timeout: 10000 });
   await page.waitForSelector(`.session:has-text("${name}") .session-sub:has-text("等你确认：Bash")`);
   await page.waitForSelector(".mini-pet .mood-worried");
+  assert((await page.title()).startsWith("(1) 等你确认"), `window title counts waiting sessions: ${await page.title()}`);
+  await page.waitForSelector(".term-bar .status-pill.st-waiting");
   assert((await api("/api/state")).pet.message.includes("在等你确认"), "pet reacts to waiting");
   log("approval card: question, command, options; a tap sends the option's number");
   await page.waitForSelector('.prompt-card .prompt-q:has-text("Do you want to proceed?")', { timeout: 5000 });
@@ -464,6 +568,10 @@ try {
       const all = [...me.hand, ...(v.drawn >= 0 ? [v.drawn] : [])];
       const q = o.mustQue ? all.find((t) => Math.floor(t / 9) === me.que) : undefined;
       const pick = q ?? (v.drawn >= 0 ? v.drawn : all[all.length - 1]);
+      // my discard left the hand: a bot's pong takes it off my discard row
+      // again, so count the tile in hand instead of the discards
+      const held = (m, t) => [...(m.players[0].hand ?? []), ...(m.drawn >= 0 ? [m.drawn] : [])].filter((x) => x === t).length;
+      const gone = (m, t) => m.phase === "end" || m.players[0].discards.length > me.discards.length || held(m, t) < held(v, t);
       if (v.hints?.length && !sawHint) {
         // a discard that leaves the hand ready is marked 听, and lifting it says what it waits on
         const h = v.hints[0];
@@ -471,7 +579,7 @@ try {
         await page.locator(`.mj-hand .tile[data-tile="${h.tile}"]`).last().click();
         await page.waitForSelector('.mj-status:has-text("听：")', { timeout: 3000 });
         await page.locator(".mj-hand .tile.sel").click(); // discard it
-        await until(async () => (await api("/api/state")).mahjong.players[0].discards.length > me.discards.length || (await api("/api/state")).mahjong.phase === "end", "the hinted discard lands");
+        await until(async () => gone((await api("/api/state")).mahjong, h.tile), "the hinted discard lands");
         sawHint = tapped = true;
       } else if (!tapped) {
         const tile = page.locator(`.mj-hand .tile[data-tile="${pick}"]`).first();
@@ -483,7 +591,7 @@ try {
         let diag = "";
         await until(async () => {
           const m = (await api("/api/state")).mahjong;
-          if (m.players[0].discards.length > me.discards.length || m.phase === "end") return true;
+          if (gone(m, pick)) return true;
           const lifted = page.locator(".mj-hand .tile.sel");
           const n = await lifted.count();
           const err = await (n ? lifted.first() : tile).click({ timeout: 2000 }).then(() => "", (e) => e.message.split("\n")[0]);

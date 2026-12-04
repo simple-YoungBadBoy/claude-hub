@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, connectEvents, onUnauthorized, Unauthorized } from "./api";
 import type { HubState, MahjongView, PetState, PokerView, Session } from "./types";
 import { chime, notify } from "./notify";
@@ -7,11 +7,27 @@ import Sidebar, { groupSessions } from "./components/Sidebar";
 import { getTheme, setTheme as applyThemeChoice, type Theme } from "./theme";
 import NewSession from "./components/NewSession";
 import Terminal from "./components/Terminal";
-import Poker from "./components/Poker";
-import Mahjong from "./components/Mahjong";
 import Pet, { MiniPet } from "./components/Pet";
-import Usage from "./components/Usage";
 import LiveStrip from "./components/LiveStrip";
+import Palette, { type PaletteItem } from "./components/Palette";
+import { loadPref, savePref, stepFontSize } from "./prefs";
+
+// The games and the usage page load on first use: a smaller first download
+// over the remote link. They are fetched in the background once idle.
+const loadPoker = () => import("./components/Poker");
+const loadMahjong = () => import("./components/Mahjong");
+const loadUsage = () => import("./components/Usage");
+const Poker = lazy(loadPoker);
+const Mahjong = lazy(loadMahjong);
+const Usage = lazy(loadUsage);
+
+// The last state seen, shown at once on the next launch while connecting.
+const STATE_KEY = "hub.state";
+const RECENT_KEY = "hub.recent";
+const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+const MOD = isMac ? "⌘" : "Ctrl+";
+const TAB_NAMES: Record<Tab, string> = { chat: "对话", poker: "德州", mahjong: "麻将", pet: "宠物", usage: "用量" };
+const statusWord: Record<string, string> = { working: "工作中", waiting: "等你确认", idle: "空闲", error: "出错" };
 
 type Tab = "chat" | "poker" | "mahjong" | "pet" | "usage";
 type Toast = { id: number; msg: string; err?: boolean };
@@ -34,7 +50,12 @@ const save = (k: string, v: unknown) => {
 
 export default function App() {
   const [auth, setAuth] = useState<"checking" | "need" | "ok">("checking");
-  const [st, setSt] = useState<HubState | null>(null);
+  const [st, setSt] = useState<HubState | null>(() => loadPref<HubState | null>(STATE_KEY, null));
+  const [showOffline, setShowOffline] = useState(false);
+  const [pal, setPal] = useState(false);
+  const [sideHidden, setSideHidden] = useState<boolean>(() => load("sideHidden", false));
+  const [recent, setRecent] = useState<string[]>(() => loadPref<string[]>(RECENT_KEY, []));
+  const retryEvents = useRef<() => void>(() => {});
   const [online, setOnline] = useState(false);
   const [tab, setTab] = useState<Tab>(() => load("tab", "chat"));
   const [active, setActive] = useState<string | null>(() => load("active", null));
@@ -65,6 +86,39 @@ export default function App() {
     return () => mq.removeEventListener("change", on);
   }, []);
   useEffect(() => save("active", active), [active]);
+  useEffect(() => save("sideHidden", sideHidden), [sideHidden]);
+  useEffect(() => savePref(RECENT_KEY, recent), [recent]);
+
+  // remember the latest state for an instant next launch (not on every push)
+  useEffect(() => {
+    if (!st || auth !== "ok") return;
+    const t = window.setTimeout(() => savePref(STATE_KEY, st), 2000);
+    return () => clearTimeout(t);
+  }, [st, auth]);
+  useEffect(() => {
+    if (auth === "need") {
+      savePref(STATE_KEY, null);
+      setSt(null);
+    }
+  }, [auth]);
+
+  // a disconnect shorter than a moment isn't worth a banner
+  useEffect(() => {
+    if (online) return setShowOffline(false);
+    const t = window.setTimeout(() => setShowOffline(true), 1500);
+    return () => clearTimeout(t);
+  }, [online]);
+
+  // fetch the lazily loaded pages once the app is idle, so opening them is instant
+  useEffect(() => {
+    if (auth !== "ok") return;
+    const t = window.setTimeout(() => {
+      void loadPoker().catch(() => {});
+      void loadMahjong().catch(() => {});
+      void loadUsage().catch(() => {});
+    }, 4000);
+    return () => clearTimeout(t);
+  }, [auth]);
 
   // logged out while open (token changed, cookie gone): check again, which
   // shows the login screen
@@ -84,7 +138,7 @@ export default function App() {
   // live events
   useEffect(() => {
     if (auth !== "ok") return;
-    return connectEvents((type, data) => {
+    const ev = connectEvents((type, data) => {
       switch (type) {
         case "state":
           setSt(data as HubState);
@@ -128,6 +182,8 @@ export default function App() {
         }
       }
     }, setOnline);
+    retryEvents.current = ev.retry;
+    return ev.close;
   }, [auth]);
 
   // a tapped notification opens its session (?s=… on launch, or a message
@@ -156,7 +212,9 @@ export default function App() {
     const f = fresh.current;
     if (f && Date.now() - f.at < 10000) names.add(f.name);
     setOpened((o) => o.filter((n) => names.has(n)));
-    if (active && !names.has(active)) setActive(null);
+    // functional: a rename answered in the same moment has already set the
+    // new name, which this render's `active` doesn't know yet
+    setActive((a) => (a && !names.has(a) ? null : a));
   }, [st?.sessions]);
 
   // The docked terminal shows the current session, or the one that needs
@@ -171,29 +229,111 @@ export default function App() {
 
   const open = (name: string) => {
     fresh.current = { name, at: Date.now() };
+    setRecent((r) => [name, ...r.filter((x) => x !== name)].slice(0, 30));
     setOpened((o) => (o.includes(name) ? o : [...o.slice(-7), name]));
     setActive(name);
     setTab("chat");
     setDrawer(false);
   };
 
-  // ⌘1–9 / Ctrl+1–9: jump to the n-th Claude session in sidebar order
+  const toggleTheme = () => {
+    const t = theme === "light" ? "dark" : "light";
+    applyThemeChoice(t);
+    setThemeState(t);
+  };
+  const fontStep = (n: number) => {
+    const px = stepFontSize(n);
+    toast(`终端字号 ${px}px`);
+  };
+
+  // keyboard: ⌘K palette, ⌘B sidebar, ⌘1–9 sessions, ⌘= ⌘- ⌘0 terminal font.
+  // Captured before the terminal sees them. On other systems Ctrl+K and
+  // Ctrl+B stay with the terminal (they edit Claude's input line), so the
+  // palette is Ctrl+Shift+K and the sidebar Ctrl+Shift+B there.
   useEffect(() => {
     if (!st) return;
     const onKey = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || !/^[1-9]$/.test(e.key)) return;
-      const s = groupSessions(st.sessions).flatMap((g) => g.list)[Number(e.key) - 1];
-      if (!s) return;
-      e.preventDefault();
-      open(s.name);
+      if (e.altKey) return;
+      // ⌘1–9 / Ctrl+1–9 on any system, as before
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && /^[1-9]$/.test(e.key)) {
+        const s = groupSessions(st.sessions).flatMap((g) => g.list)[Number(e.key) - 1];
+        if (!s) return;
+        e.preventDefault();
+        open(s.name);
+        return;
+      }
+      const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+      if (!mod) return;
+      const k = e.key.toLowerCase();
+      const shiftOk = isMac ? !e.shiftKey : e.shiftKey;
+      if (k === "k" && shiftOk) {
+        e.preventDefault();
+        e.stopPropagation();
+        setPal((p) => !p);
+      } else if (k === "b" && shiftOk) {
+        e.preventDefault();
+        e.stopPropagation();
+        setSideHidden((h) => !h);
+      } else if ((e.key === "=" || e.key === "+" || e.key === "-" || e.key === "0") && (viewRef.current.tab === "chat" || dockWanted)) {
+        e.preventDefault();
+        e.stopPropagation();
+        fontStep(e.key === "-" ? -1 : e.key === "0" ? 0 : 1);
+      }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   });
 
-  if (auth === "checking") return <div className="splash">连接中…</div>;
+  // the window title says when a session needs you (seen in the Dock, tabs)
+  const waitingNames = st ? st.sessions.filter((s) => s.claude && s.status === "waiting").map((s) => s.name) : [];
+  useEffect(() => {
+    document.title = waitingNames.length ? `(${waitingNames.length}) 等你确认 · Claude Hub` : "Claude Hub";
+  }, [waitingNames.join("\n")]);
+
+  const paletteItems = useMemo<PaletteItem[]>(() => {
+    if (!st || !pal) return [];
+    const items: PaletteItem[] = [];
+    const ordered = groupSessions(st.sessions).flatMap((g) => g.list);
+    const keyOf = new Map(ordered.map((s, i) => [s.name, i + 1]));
+    // the ones that need you first, then most recently used
+    const urgent = (s: Session) => (s.status === "waiting" || s.status === "error" ? 0 : 1);
+    const rec = (n: string) => {
+      const i = recent.indexOf(n);
+      return i < 0 ? 999 : i;
+    };
+    const sessions = [...st.sessions].sort((a, b) => urgent(a) - urgent(b) || rec(a.name) - rec(b.name) || Number(!a.claude) - Number(!b.claude) || b.created - a.created);
+    for (const s of sessions) {
+      const k = keyOf.get(s.name);
+      const dir = s.path.split("/").filter(Boolean).pop() || s.path;
+      items.push({
+        id: "s:" + s.name,
+        group: "会话",
+        icon: !s.claude ? "▫️" : s.status === "waiting" ? "❓" : s.status === "error" ? "❌" : s.status === "working" ? "⚙️" : "💬",
+        label: s.name,
+        sub: [s.claude ? statusWord[s.status] : s.command, s.summary?.title, "📁 " + dir].filter(Boolean).join(" · "),
+        hint: k && k <= 9 ? `${MOD}${k}` : undefined,
+        run: () => open(s.name),
+      });
+    }
+    items.push({ id: "new", group: "新建", icon: "＋", label: "新对话", sub: "选目录、新开一个 Claude", run: () => setNewOpen({}) });
+    for (const d of st.dirs.slice(0, 12)) {
+      items.push({ id: "new:" + d, group: "新建", icon: "📁", label: `在 ${d.split("/").filter(Boolean).pop() || d} 里新开对话`, sub: d, run: () => setNewOpen({ dir: d }) });
+    }
+    (Object.keys(TAB_NAMES) as Tab[]).forEach((t) => items.push({ id: "tab:" + t, group: "页面", icon: { chat: "💬", poker: "🃏", mahjong: "🀄", pet: "🐾", usage: "📊" }[t], label: `打开${t === "pet" ? st.pet.name : TAB_NAMES[t]}`, run: () => setTab(t) }));
+    items.push(
+      { id: "theme", group: "设置", icon: theme === "light" ? "🌙" : "☀️", label: theme === "light" ? "换成深色" : "换成浅色（纸张）", run: toggleTheme },
+      { id: "side", group: "设置", icon: "◧", label: sideHidden ? "显示会话列表" : "收起会话列表", sub: "终端更宽", hint: isMac ? "⌘B" : "Ctrl+Shift+B", run: () => setSideHidden((h) => !h) },
+      { id: "font+", group: "设置", icon: "🔍", label: "终端字号放大", hint: `${MOD}=`, keep: true, run: () => fontStep(1) },
+      { id: "font-", group: "设置", icon: "🔍", label: "终端字号缩小", hint: `${MOD}-`, keep: true, run: () => fontStep(-1) },
+      { id: "font0", group: "设置", icon: "🔍", label: "终端字号还原", hint: `${MOD}0`, run: () => fontStep(0) },
+    );
+    if (wide) items.push({ id: "dock", group: "设置", icon: "▥", label: dock ? "玩的时候不显示右侧终端" : "玩的时候在右侧显示终端", run: () => setDock((d) => !d) });
+    items.push({ id: "reload", group: "设置", icon: "↻", label: "重新加载页面", run: () => location.reload() });
+    return items;
+  }, [st, pal, recent, theme, sideHidden, wide, dock]); // eslint-disable-line react-hooks/exhaustive-deps
+
   if (auth === "need") return <Login onDone={() => setAuth("checking")} />;
-  if (!st) return <div className="splash">{online ? "加载中…" : "连不上服务器，重试中…"}</div>;
+  if (!st) return <div className="splash">{auth === "checking" ? "连接中…" : online ? "加载中…" : "连不上服务器，重试中…"}</div>;
 
   const anyWorking = st.sessions.some((s) => s.status === "working");
   const petSignals = { working: anyWorking, waiting: st.sessions.some((s) => s.status === "waiting"), error: st.sessions.some((s) => s.status === "error") };
@@ -204,14 +344,21 @@ export default function App() {
   };
 
   return (
-    <div className="app">
+    <div className={`app ${sideHidden ? "side-hidden" : ""}`}>
       {drawer && <div className="drawer-bg" onClick={() => setDrawer(false)} />}
       <aside className={`sidebar ${drawer ? "open" : ""}`}>
         <div className="brand">
           <img src="/icon.svg" alt="" />
           <span>Claude Hub</span>
           <span className={`online ${online ? "on" : ""}`} title={online ? "已连接" : "断开，重连中"} />
+          <button className="icon side-btn desktop-only" title={`收起会话列表（${isMac ? "⌘B" : "Ctrl+Shift+B"}）`} onClick={() => setSideHidden(true)}>
+            «
+          </button>
         </div>
+        <button className="pal-open" onClick={() => setPal(true)} title="搜会话、切换、操作">
+          <span>🔍 搜索 / 跳转</span>
+          <kbd>{isMac ? "⌘K" : "Ctrl+Shift+K"}</kbd>
+        </button>
         <Sidebar
           sessions={st.sessions}
           hooks={st.hooks}
@@ -252,7 +399,18 @@ export default function App() {
       </aside>
 
       <main className="main">
+        {showOffline && (
+          <div className="offline-bar">
+            <span>⚠️ 与服务器断开了，正在重连…{auth === "checking" ? "（先显示上次的内容）" : ""}</span>
+            <button onClick={() => retryEvents.current()}>立即重连</button>
+          </div>
+        )}
         <nav className="tabs">
+          {sideHidden && (
+            <button className="side-show desktop-only" title={`显示会话列表（${isMac ? "⌘B" : "Ctrl+Shift+B"}）`} onClick={() => setSideHidden(false)}>
+              »{counts.waiting > 0 && <span className="badge waiting">{counts.waiting}</span>}
+            </button>
+          )}
           <button className="menu-btn" onClick={() => setDrawer(true)} aria-label="会话列表">
             <i>☰</i>
             <span className="tl">会话</span>
@@ -288,15 +446,7 @@ export default function App() {
               ▥
             </button>
           )}
-          <button
-            className="ghost theme-btn"
-            title={theme === "light" ? "换成深色" : "换成浅色（纸张）"}
-            onClick={() => {
-              const t = theme === "light" ? "dark" : "light";
-              applyThemeChoice(t);
-              setThemeState(t);
-            }}
-          >
+          <button className="ghost theme-btn" title={theme === "light" ? "换成深色" : "换成浅色（纸张）"} onClick={toggleTheme}>
             {theme === "light" ? "🌙" : "☀️"}
           </button>
           <span className="chips" title="筹码：德州、麻将和宠物商店通用">
@@ -315,6 +465,7 @@ export default function App() {
                 visible={(tab === "chat" || docked) && active === n}
                 docked={docked}
                 onToast={toast}
+                onPalette={() => setPal(true)}
               />
             ))}
             {(!active || !opened.includes(active)) && (
@@ -328,9 +479,11 @@ export default function App() {
               </div>
             )}
           </div>
-          {tab === "usage" && <Usage onToast={toast} />}
-          {tab === "poker" && <Poker v={st.poker} onToast={toast} />}
-          {tab === "mahjong" && <Mahjong v={st.mahjong} onToast={toast} />}
+          <Suspense fallback={<div className="splash page-loading">加载中…</div>}>
+            {tab === "usage" && <Usage onToast={toast} />}
+            {tab === "poker" && <Poker v={st.poker} onToast={toast} />}
+            {tab === "mahjong" && <Mahjong v={st.mahjong} onToast={toast} />}
+          </Suspense>
           {tab === "pet" && <Pet pet={st.pet} foods={st.foods} hats={st.hats} chips={st.poker.stats.chips} signals={petSignals} onToast={toast} />}
         </div>
       </main>
@@ -346,6 +499,8 @@ export default function App() {
           }}
         />
       )}
+
+      {pal && <Palette items={paletteItems} onClose={() => setPal(false)} />}
 
       <div className="toasts">
         {toasts.map((t) => (

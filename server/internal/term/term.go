@@ -1,7 +1,8 @@
 // Package term bridges a websocket to `tmux attach` running in a pty.
 //
-// Client → server: text frames with JSON {"t":"i","d":"<input>"} or
-// {"t":"r","c":cols,"r":rows}. Server → client: binary frames of raw output.
+// Client → server: text frames with JSON {"t":"i","d":"<input>"},
+// {"t":"r","c":cols,"r":rows} or {"t":"p"} (ping). Server → client: binary
+// frames of raw output; text frames {"t":"pong"} and {"t":"exit"}.
 package term
 
 import (
@@ -196,6 +197,14 @@ func Serve(ws *websocket.Conn, session string, c, r int) {
 		switch m.T {
 		case "i":
 			if _, err := f.Write([]byte(m.D)); err != nil {
+				return
+			}
+		case "p": // liveness check from the page: answer at once
+			wmu.Lock()
+			ws.SetWriteDeadline(time.Now().Add(writeWait))
+			werr := ws.WriteMessage(websocket.TextMessage, []byte(`{"t":"pong"}`))
+			wmu.Unlock()
+			if werr != nil {
 				return
 			}
 		case "r":
