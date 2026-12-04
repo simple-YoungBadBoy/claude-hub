@@ -214,6 +214,7 @@ try {
     document.body.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
   });
   await until(() => readdirSync(uploads).length === 4, "shrunk photo stored");
+  await page.waitForSelector('.term-bar button:has-text("📎 图片")'); // upload finished
   const jpgWidth = (b) => {
     for (let i = 2; i < b.length - 9; ) {
       if (b[i] !== 0xff) return 0;

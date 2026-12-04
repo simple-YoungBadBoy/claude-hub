@@ -7,6 +7,7 @@
 - Text typed in the input bar but not sent is kept per session across switching, reloads and reconnects.
 - ⌘= / ⌘- / ⌘0 change the terminal font size; ⌘B (Ctrl+Shift+B) hides the session list for a wider terminal. The terminal bar shows when Claude is working or waiting for you, and the window title counts sessions waiting for you.
 - Big photos are shrunk to 2000 px on the device before they are sent (much faster from a phone; Claude scales them down anyway), and the 📎 button shows the upload progress.
+- Fix: an upload finishing no longer pulls the cursor back to the input bar while you're typing somewhere else.
 - Fix: renaming a session sometimes closed its terminal (when the new session list and the rename's answer arrived at the same moment).
 
 - ⌘V of a screenshot now sends it from anywhere on the page, not only with the cursor in the terminal or input bar. Pasting just an image file name (what a file copied in Finder gives) explains how to send it instead; tip: on the Mac, ⌃⌘⇧4 screenshots to the clipboard (or set ⌘⇧5 → Options → Save to Clipboard), then ⌘V.

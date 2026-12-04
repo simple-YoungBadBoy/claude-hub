@@ -663,7 +663,10 @@ export default function Terminal({ session, info, visible, docked, onToast, onPa
       onToast(`上传失败：${(e as Error).message}`, true);
     } finally {
       setBusy(false);
-      focusInput();
+      // back to typing, unless you've moved on to another field meanwhile
+      // (an upload can take a while: the palette, a rename, a dialog)
+      const el = document.activeElement;
+      if (visible && (!el || el === document.body || box.current?.closest(".term-wrap")?.contains(el))) focusInput();
     }
   };
 
