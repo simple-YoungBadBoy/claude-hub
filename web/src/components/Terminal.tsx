@@ -453,7 +453,10 @@ export default function Terminal({ session, info, visible, docked, onToast, onPa
   const sendInput = (d: string) => void sockRef.current?.send(JSON.stringify({ t: "i", d }));
   // Where typing goes: the input bar when it's open (on phones only after a
   // tap, so the soft keyboard doesn't cover the screen), else the terminal.
+  // Never pulls focus out of an open dialog (the ⌘K palette): a late re-fit
+  // or a finished upload would otherwise swallow what you type there.
   const focusInput = () => {
+    if (document.activeElement?.closest('[role="dialog"]')) return;
     if (draftRef.current) {
       if (!coarse) draftRef.current.focus();
     } else termRef.current?.focus();

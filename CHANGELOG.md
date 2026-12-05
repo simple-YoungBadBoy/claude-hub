@@ -9,6 +9,7 @@
 - Text typed in the input bar but not sent is kept per session across switching, reloads and reconnects.
 - ⌘= / ⌘- / ⌘0 change the terminal font size; ⌘B (Ctrl+Shift+B) hides the session list for a wider terminal. The terminal bar shows when Claude is working or waiting for you, and the window title counts sessions waiting for you.
 - Big photos are shrunk to 2000 px on the device before they are sent (much faster from a phone; Claude scales them down anyway), and the 📎 button shows the upload progress.
+- Fix: the ⌘K palette keeps the focus even when the terminal re-fits or an upload finishes right after it opens.
 - Fix: an upload finishing no longer pulls the cursor back to the input bar while you're typing somewhere else.
 - Fix: renaming a session sometimes closed its terminal (when the new session list and the rename's answer arrived at the same moment).
 
