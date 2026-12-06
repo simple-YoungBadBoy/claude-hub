@@ -13,7 +13,7 @@ Mac: Claude Hub.app (Tauri 壳) ──Tailscale──> 服务器 claude-hub (Go,
 
 | 目录 | 内容 |
 |---|---|
-| `server/` | Go 1.22，无框架。`main.go` 路由/鉴权/上传；`internal/tmux` 会话管理与状态识别（有 hooks 时以 hook 事件为准、读屏纠正；没有时读屏：`esc to interrupt` = 工作中）；`internal/hooks` 是 `claude-hub hook` 客户端与 settings.json 安装器；`internal/usage` 增量统计 `~/.claude/projects` 里的 token 用量；`internal/term` pty 跑 `tmux attach` 转 websocket；`internal/poker` 德州引擎+机器人；`internal/pet` 宠物；`internal/hub` 事件广播；`internal/task` 任务（一个需求派一个 Claude：`claude --worktree` 起会话、记录、git 状态、不带强制的清理）；`internal/workspace` 会话目录的只读视图（文件、diff、原始文件） |
+| `server/` | Go 1.22，无框架。`main.go` 路由/鉴权/上传；`internal/tmux` 会话管理与状态识别（有 hooks 时以 hook 事件为准、读屏纠正；没有时读屏：`esc to interrupt` = 工作中）；`internal/hooks` 是 `claude-hub hook` 客户端与 settings.json 安装器；`internal/usage` 增量统计 `~/.claude/projects` 里的 token 用量；`internal/term` pty 跑 `tmux attach` 转 websocket；`internal/poker` 德州引擎+机器人；`internal/pet` 宠物；`internal/hub` 事件广播；`internal/task` 任务（一个需求派一个 Claude：`claude --worktree` 起会话、记录、git 状态、不带强制的清理）；`internal/taskcli` 是 `claude-hub task` 命令行（只连本机 hub 的 HTTP 接口，供主对话里的 Claude 派任务、等结果）；`internal/workspace` 会话目录的只读视图（文件、diff、原始文件） |
 | `web/` | Vite + React + TS，编译进 `server/webdist` 再 `go:embed`。界面改动只需重新部署服务器，Mac 端 ⌘R 即可 |
 | `web/public/` | PWA：`manifest.webmanifest`、iOS 图标（`scripts/make-icons.py` 由 `icon.svg` 生成）；手机布局在 `styles.css` 的 `max-width: 700px` 段 |
 | `mac/` | Tauri v2 壳：设置页 + 本地转发 + 原生通知。**尽量不改**——能在 server/web 做的就不要放进 App（App 更新要用户重装） |
@@ -113,4 +113,7 @@ claude plugin validate . && claude plugin validate plugin   # 改了插件/skill
 - 图片靠 tmux 括号粘贴（`paste-buffer -p`）让 Claude Code 识别成 `[Image #N]`，不要改成 `send-keys`。
 - 插件名不能以 `claude-` 开头（官方保留）。
 - 用户的 `~/.claude/settings.json` 只能由用户本人改（让用户执行 `! ~/claude-hub/bin/claude-hub hooks install`）；测试里一律用临时 `CLAUDE_CONFIG_DIR`。
+- `claude --worktree` 在 Claude 没信任过的目录里不弹确认框，直接报错退出（信任不从上级目录继承，记在 `~/.claude.json` 的 `projects[路径].hasTrustDialogAccepted`）；新分支默认从远端默认分支开出，不含本地没推送的提交；会话被杀掉后 worktree 上会留一把锁（原因是 `claude session … (pid N start …)`），要先确认那个进程已退出再 `git worktree unlock`。
+- 一轮结束（Stop）不等于任务做完：后台还有子代理或命令时 Claude Code 也会触发 Stop，之后自己唤醒会话（唤醒表现为一条 `<task-notification>` 的 UserPromptSubmit）。判断「做完」要看 Stop 数据里的 `background_tasks`（`hookstate.go`）。
+- 等后台命令不要写 `until ! pgrep -f "某命令"` 这种循环：`pgrep -f` 会匹配到循环自己的命令行，永远不退出。
 - 按 Esc 打断时 Claude Code 不触发 Stop hook，所以 hook 状态要靠读屏纠正（`hookstate.go` 的 `resolve`）。

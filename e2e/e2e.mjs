@@ -1243,6 +1243,105 @@ try {
   assert((await api("/api/state")).tasks.length === 1, "record deleted");
   tmux("kill-session", "-t", `=${mainSess}`);
 
+  log("task CLI: a session dispatches two requirements (one from stdin, hostile); the page shows them under it");
+  const lead = (await api("/api/sessions", { name: "lead", dir: proj })).name;
+  await until(() => screen(lead).includes("fake claude ready"), "dispatching session started");
+  const leadPane = tmux("display-message", "-p", "-t", `=${lead}:`, "#{pane_id}").trim();
+  const cliEnv = { ...gitEnv, TMUX_PANE: leadPane };
+  const cli = (args, input) => execFileSync(bin, ["task", ...args], { env: cliEnv, cwd: join(proj, ".claude"), input: input ?? "", encoding: "utf8" });
+  const hostile2 = "Fix the README（带 'quote' 和 $(touch pwned2) `id` \\ $HOME）\n第二行";
+  mkdirSync(join(proj, ".claude"), { recursive: true });
+  const newOut = cli(["new", "Write slow docs for the export", "-"], hostile2);
+  const ids = [...newOut.matchAll(/^\s+([0-9a-f]{10})\s+会话/gm)].map((m) => m[1]);
+  assert(ids.length === 2 && newOut.includes(`派出了 2 个任务（项目 ${proj}）`) && newOut.includes(`task wait ${ids.join(" ")}`) && newOut.includes(`${lead} 名下`), `task new output:\n${newOut}`);
+  const all = (await api("/api/state")).tasks;
+  const tc = all.find((t) => t.id === ids[0]);
+  const td = all.find((t) => t.id === ids[1]);
+  assert(tc.parent === lead && td.parent === lead && tc.title === "Write slow docs for the export" && td.text === hostile2, `records: ${JSON.stringify([tc, td])}`);
+  assert(cli(["list"]).includes(ids[0].slice(0, 10)) && cli(["show", ids[1].slice(0, 5)]).includes(td.worktreePath), "list and show (by a prefix)");
+
+  log("task CLI: wait, started before the workers finish, keeps the dispatching session on 等任务 (no 未读) and prints their last words");
+  let waitOut = "";
+  let waitCode = null;
+  const waiter = spawn(bin, ["task", "wait", ids[0].slice(0, 6), ids[1]], { env: cliEnv, cwd: proj, stdio: ["ignore", "pipe", "pipe"] });
+  waiter.stdout.on("data", (d) => (waitOut += d));
+  waiter.stderr.on("data", (d) => (waitOut += d));
+  waiter.on("exit", (c) => (waitCode = c));
+  await page.click('nav.tabs button:has-text("总览")');
+  const leadCard = page.locator(`.board-card[data-session="${lead}"]`);
+  await leadCard.locator('.board-status:has-text("等任务")').waitFor({ timeout: 10000 });
+  await leadCard.locator('.task-children:has-text("派出了 2 个任务")').waitFor();
+  const cardC = page.locator(`.board-card[data-task="${tc.id}"]`);
+  await cardC.locator(`.task-parent:has-text("由 ${lead} 派出")`).waitFor();
+  const leadGroup = page.locator('.project:has(.project-head:has-text("proj"))');
+  await until(async () => (await leadGroup.locator(".session.child").count()) === 2, "both tasks indented in the sidebar");
+  const rows = await leadGroup.locator(".session .session-name").allInnerTexts();
+  const li = rows.findIndex((r) => r.trim() === lead);
+  assert(li >= 0 && [rows[li + 1], rows[li + 2]].every((r) => [tc.session, td.session].includes(r.trim())), `tasks right under their session: ${rows}`);
+  await until(async () => (await api("/api/state")).tasks.find((t) => t.id === td.id).state === "review", "the quick task is done first", 20000);
+  await leadCard.locator('.task-children:has-text("1 个待验收")').waitFor({ timeout: 5000 });
+  await leadCard.locator('.board-status:has-text("等任务")').waitFor();
+  assert(waitCode === null, "still waiting on the slow one");
+  assert(!(await leadCard.locator(".board-unread").count()), "no 未读 while waiting");
+  await leadCard.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: join(out, "10-dispatch-parent.png") });
+  {
+    const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+    await phone.addCookies([{ name: "claudehub", value: token, url: base }]);
+    const m = await phone.newPage();
+    m.on("pageerror", (e) => pageErrors.push("phone: " + String(e)));
+    await m.goto(base);
+    await m.tap('nav.tabs button:has-text("总览")');
+    const pc = m.locator(`.board-card[data-session="${lead}"]`);
+    await pc.locator(".task-children").waitFor();
+    await pc.scrollIntoViewIfNeeded();
+    const w = await m.evaluate(() => [document.documentElement.scrollWidth, innerWidth]);
+    assert(w[0] <= w[1], `parent and children fit the phone (${w})`);
+    await m.screenshot({ path: join(out, "10-phone-dispatch-parent.png") });
+    await m.locator(`.board-card[data-task="${tc.id}"]`).scrollIntoViewIfNeeded();
+    await m.screenshot({ path: join(out, "10-phone-dispatch-child.png") });
+    await phone.close();
+  }
+  await until(() => waitCode !== null, "wait returned after the workers finished", 30000);
+  assert(waitCode === 0 && waitOut.includes("2 个任务都做完了") && waitOut.includes("任务做完了：Write slow docs") && waitOut.includes(td.worktreePath), `wait output (${waitCode}):\n${waitOut}`);
+  assert(!(await leadCard.locator(".board-unread").count()), "no 未读 right after the wait either");
+  await cardC.locator(`.task-parent`).click();
+  await page.waitForSelector(`.session.active >> text=${lead}`);
+  await page.click('nav.tabs button:has-text("总览")');
+
+  log("task CLI: send reaches a worker; finish cleans a merged one; nothing ran from the requirement");
+  assert(cli(["send", tc.id, "再检查一遍"]).includes("已发给"), "send");
+  await until(() => screen(tc.session).includes("got: 再检查一遍"), "follow-up reached the worker");
+  assert(!existsSync(join(td.worktreePath, "pwned2")) && !existsSync(join(proj, "pwned2")), "the stdin requirement never ran");
+  writeFileSync(join(tc.worktreePath, "docs.md"), "docs\n");
+  tgit(tc.worktreePath, "add", ".");
+  tgit(tc.worktreePath, "commit", "-qm", "docs");
+  let refusedOut = "";
+  try {
+    cli(["finish", tc.id]);
+  } catch (e) {
+    refusedOut = String(e.stderr);
+  }
+  assert(refusedOut.includes("没合并"), `finish refuses an unmerged task: ${refusedOut}`);
+  tgit(proj, "merge", "-q", "--no-edit", tc.branch);
+  assert(cli(["finish", tc.id]).includes("worktree 和分支已删除"), "finish cleans a merged task");
+  assert(!existsSync(tc.worktreePath) && tgit(proj, "branch", "--list", tc.branch).trim() === "", "worktree and branch gone");
+  await until(() => !tmux("ls").includes(tc.session + ":"), "worker session closed");
+  assert(cli(["finish", td.id]).includes("已删除"), "the unchanged one too");
+
+  log("/dispatch: hooks install writes the command into the (temporary) Claude config; / completes it");
+  const instOut = hooksCli("install");
+  const cmdFile = join(claudeConfig, "commands", "dispatch.md");
+  assert(instOut.includes("已安装 /dispatch") && readFileSync(cmdFile, "utf8").includes(`${bin} task new`), `install: ${instOut}`);
+  assert(hooksCli("install").includes("已是最新"), "installing twice is harmless");
+  await page.click(`.session >> text=${lead}`);
+  await page.click(".composer textarea");
+  await page.keyboard.type("/disp");
+  await page.waitForSelector('.sugg button:has-text("/dispatch")', { timeout: 5000 });
+  await page.fill(".composer textarea", "");
+  assert(hooksCli("uninstall").includes("已移除 /dispatch") && !existsSync(cmdFile), "uninstall removes it");
+  tmux("kill-session", "-t", `=${lead}`);
+
   log("总览 with no Claude session: a line and a 新对话 button");
   await page.click('nav.tabs button:has-text("总览")');
   await page.waitForSelector('.board-empty button:has-text("新对话")', { timeout: 10000 });

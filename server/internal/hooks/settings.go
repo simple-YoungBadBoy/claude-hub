@@ -36,14 +36,23 @@ func SettingsPath() string {
 	return filepath.Join(home, ".claude", "settings.json")
 }
 
-// Command is the hook command for this binary.
-func Command() (string, error) {
+// Executable is the absolute path of this binary, symlinks resolved.
+func Executable() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return "", err
 	}
 	if r, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = r
+	}
+	return exe, nil
+}
+
+// Command is the hook command for this binary.
+func Command() (string, error) {
+	exe, err := Executable()
+	if err != nil {
+		return "", err
 	}
 	if strings.ContainsAny(exe, " '\"") {
 		return fmt.Sprintf("%q hook", exe), nil

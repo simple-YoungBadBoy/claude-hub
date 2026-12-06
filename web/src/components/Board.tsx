@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { api } from "../api";
 import { loadDraft, loadPref, onDraft, saveDraft, savePref } from "../prefs";
-import { gitLine, liveTasks, notCleanWhy, projectOf, requestInspect, sessionProject, taskStateText } from "../tasks";
+import { childrenLine, childTasks, gitLine, liveTasks, notCleanWhy, projectOf, requestInspect, sessionProject, taskStateText } from "../tasks";
 import type { Session, Task } from "../types";
 import PromptCard from "./PromptCard";
 import { age, base, clearField, ContextBar, shortPath, statusText } from "./SessionBits";
@@ -105,7 +105,7 @@ export default function Board({ sessions, tasks, dirs, composeDir, composeFocus,
       ) : (
         <div className="board-grid">
           {list.map((s) => (
-            <Card key={s.name} s={s} task={byName.get(s.name)} onOpen={onOpen} onToast={onToast} />
+            <Card key={s.name} s={s} task={byName.get(s.name)} kids={childrenLine(childTasks(tasks, s.name))} live={sessions} onOpen={onOpen} onToast={onToast} />
           ))}
         </div>
       )}
@@ -114,7 +114,9 @@ export default function Board({ sessions, tasks, dirs, composeDir, composeFocus,
   );
 }
 
-function Card({ s, task, onOpen, onToast }: { s: Session; task?: Task; onOpen: (name: string) => void; onToast: Props["onToast"] }) {
+type CardProps = { s: Session; task?: Task; kids: string; live: Session[]; onOpen: (name: string) => void; onToast: Props["onToast"] };
+
+function Card({ s, task, kids, live, onOpen, onToast }: CardProps) {
   // Uncontrolled, like the terminal's input bar: a controlled value re-applied
   // by a hub push mid-composition wipes the pinyin of iOS keyboards.
   const box = useRef<HTMLTextAreaElement>(null);
@@ -207,8 +209,13 @@ function Card({ s, task, onOpen, onToast }: { s: Session; task?: Task; onOpen: (
       <div className="board-title" onClick={() => onOpen(s.name)} title={task ? task.text : undefined}>
         {title}
       </div>
+      {kids && (
+        <div className="task-children small" title="用 claude-hub task 从这个会话派出的任务">
+          {kids}
+        </div>
+      )}
       {task ? (
-        <TaskInfo task={task} s={s} />
+        <TaskInfo task={task} s={s} parentOpen={task.parent && live.some((x) => x.name === task.parent) ? () => onOpen(task.parent!) : undefined} />
       ) : (
         <div className="board-where muted small" title={s.path}>
           📁 {shortPath(s.path)}
@@ -262,7 +269,7 @@ function Card({ s, task, onOpen, onToast }: { s: Session; task?: Task; onOpen: (
 const enc = encodeURIComponent;
 
 // what a task card says about its task under the title
-function TaskInfo({ task, s }: { task: Task; s: Session }) {
+function TaskInfo({ task, s, parentOpen }: { task: Task; s: Session; parentOpen?: () => void }) {
   const [full, setFull] = useState(false);
   const g = gitLine(task);
   const more = task.text.trim() !== task.title;
@@ -277,6 +284,14 @@ function TaskInfo({ task, s }: { task: Task; s: Session }) {
         <span title={task.dir}>📁 {base(task.dir)}</span>
         {task.model && <span>· {task.model}</span>}
         <span title="tmux 会话">· {s.name}</span>
+        {task.parent &&
+          (parentOpen ? (
+            <button className="ghost task-parent" title={`打开派出它的会话 ${task.parent}`} onClick={parentOpen}>
+              ↖ 由 {task.parent} 派出
+            </button>
+          ) : (
+            <span className="task-parent">· 由 {task.parent} 派出</span>
+          ))}
         {more && (
           <button className="ghost task-full" onClick={() => setFull(!full)}>
             {full ? "收起" : "需求全文"}

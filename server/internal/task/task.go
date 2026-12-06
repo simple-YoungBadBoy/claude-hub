@@ -42,6 +42,7 @@ type Task struct {
 	Text         string `json:"text"`
 	Title        string `json:"title"`
 	Session      string `json:"session"`
+	Parent       string `json:"parent,omitempty"`       // the session that dispatched it (resolved from its pane by the hub)
 	Worktree     string `json:"worktree,omitempty"`     // name, as given to --worktree
 	WorktreePath string `json:"worktreePath,omitempty"` // recorded at creation; the only path ever removed
 	Branch       string `json:"branch,omitempty"`
@@ -83,15 +84,19 @@ type Manager struct {
 	// has polled); Run syncs with it too (a session that ended before the
 	// monitor reported a change).
 	Sessions func() []tmux.Session
+	// PaneSession resolves a tmux pane id to its session ("" when unknown):
+	// a dispatching session is named by its pane, never by the client.
+	PaneSession func(pane string) string
 
-	mu    sync.Mutex
-	tasks []*Task
-	gitMu sync.Mutex // one git refresh at a time
+	mu      sync.Mutex
+	tasks   []*Task
+	gitMu   sync.Mutex    // one git refresh at a time
+	changeC chan struct{} // closed and replaced on every change
 }
 
 // Open loads the tasks saved in dataDir.
 func Open(dataDir string) *Manager {
-	m := &Manager{dir: dataDir, Start: tmux.CreateArgv, Kill: tmux.Kill}
+	m := &Manager{dir: dataDir, Start: tmux.CreateArgv, Kill: tmux.Kill, PaneSession: tmux.PaneSession, changeC: make(chan struct{})}
 	var saved []*Task
 	if err := store.Load(m.file(), &saved); err == nil {
 		m.tasks = saved
@@ -125,8 +130,23 @@ func (m *Manager) listLocked() []Task {
 	return out
 }
 
+// Changes is closed at the next change of any task (a fresh channel each
+// time): a waiter takes it, reads the list, and waits on it.
+func (m *Manager) Changes() <-chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.changeC == nil {
+		m.changeC = make(chan struct{})
+	}
+	return m.changeC
+}
+
 // changed saves and announces the list. Called with mu held.
 func (m *Manager) changed() {
+	if m.changeC != nil {
+		close(m.changeC)
+	}
+	m.changeC = make(chan struct{})
 	if err := store.Save(m.file(), m.tasks); err != nil {
 		fmt.Fprintln(os.Stderr, "tasks.json:", err)
 	}
@@ -152,7 +172,15 @@ type Request struct {
 	Texts    []string `json:"texts"`
 	Worktree *bool    `json:"worktree"` // nil: yes when the directory is a git repository
 	Model    string   `json:"model"`
+	// Pane is the tmux pane the request came from (`claude-hub task new`
+	// sends $TMUX_PANE); the hub resolves it to the dispatching session.
+	Pane string `json:"pane"`
 }
+
+var paneRe = regexp.MustCompile(`^%[0-9]{1,9}$`)
+
+// ValidPane reports whether p looks like a tmux pane id ("%12").
+func ValidPane(p string) bool { return paneRe.MatchString(p) }
 
 var modelRe = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{0,63}$`)
 
@@ -314,6 +342,10 @@ func (m *Manager) Create(req Request) ([]Task, error) {
 	if err := os.MkdirAll(m.textDir(), 0o700); err != nil {
 		return nil, err
 	}
+	parent := ""
+	if ValidPane(req.Pane) && m.PaneSession != nil {
+		parent = m.PaneSession(req.Pane)
+	}
 
 	m.mu.Lock()
 	used := map[string]bool{}
@@ -326,7 +358,7 @@ func (m *Manager) Create(req Request) ([]Task, error) {
 
 	var made []Task
 	for _, text := range texts {
-		t := &Task{ID: newID(), Dir: proj.Dir, Text: text, Title: Title(text), Model: model, Created: time.Now().Unix(), State: Starting}
+		t := &Task{ID: newID(), Dir: proj.Dir, Text: text, Title: Title(text), Model: model, Parent: parent, Created: time.Now().Unix(), State: Starting}
 		name := "task-" + t.ID[:6]
 		if useWT {
 			wt := uniqueName(baseName(t.Title, t.ID), func(n string) bool { return used[n] || nameTaken(proj.Dir, n) })
@@ -427,16 +459,46 @@ func (m *Manager) SyncAt(list []tmux.Session, now time.Time) {
 	}
 }
 
-// Renamed follows a session's new name.
+// Renamed follows a session's new name, as a worker's and as a parent's.
 func (m *Manager) Renamed(old, name string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	dirty := false
 	for _, t := range m.tasks {
 		if t.Ended == 0 && t.Session == old {
 			t.Session = name
-			m.changed()
+			dirty = true
+		}
+		if t.Parent == old {
+			t.Parent = name
+			dirty = true
 		}
 	}
+	if dirty {
+		m.changed()
+	}
+}
+
+// Finished reports whether a task is done for a waiter: it finished a turn
+// and is to review, or it ended. A worker waiting on its user is not.
+func Finished(state string) bool { return state == Review || state == Ended }
+
+// WaitDone reports whether a wait on tasks in these states is over: all of
+// them finished, or with any, one of them.
+func WaitDone(states []string, any bool) bool {
+	if len(states) == 0 {
+		return true
+	}
+	n := 0
+	for _, s := range states {
+		if Finished(s) {
+			n++
+		}
+	}
+	if any {
+		return n > 0
+	}
+	return n == len(states)
 }
 
 // ---- git facts ----

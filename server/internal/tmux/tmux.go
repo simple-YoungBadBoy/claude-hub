@@ -179,6 +179,19 @@ func Exists(name string) bool {
 	return err == nil
 }
 
+// PaneSession is the name of the session a pane belongs to, "" when the
+// pane id is malformed or no such pane exists.
+func PaneSession(pane string) string {
+	if len(pane) < 2 || pane[0] != '%' || strings.TrimLeft(pane[1:], "0123456789") != "" || len(pane) > 10 {
+		return ""
+	}
+	out, err := run("display-message", "-p", "-t", pane, "#{session_name}")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
 // Create starts a detached session running command in dir and returns its name.
 func Create(name, dir, command string) (string, error) {
 	return CreateArgv(name, dir, []string{command})

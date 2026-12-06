@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"claudehub/internal/task"
+	"claudehub/internal/tmux"
 	"claudehub/internal/workspace"
 )
 
@@ -130,5 +132,54 @@ func TestStreamAuth(t *testing.T) {
 	h(w, r)
 	if w.Code != http.StatusForbidden || w.Header().Get("Content-Type") != "application/json" || w.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Errorf("outside: %d %v", w.Code, w.Header())
+	}
+}
+
+func TestWaitText(t *testing.T) {
+	got := waitText([]string{task.Working, task.Starting, task.Waiting, task.Review})
+	if got != "等任务：1 个等你确认，2 个在做，1 个做完了" {
+		t.Fatalf("%q", got)
+	}
+}
+
+// One long poll of `task wait`: held until the task finishes its turn.
+func TestWaitTasksLongPoll(t *testing.T) {
+	m := task.Open(t.TempDir())
+	m.Command = "claude"
+	m.Start = func(name, dir string, argv []string) (string, error) { return "cc-" + name, nil }
+	m.PaneSession = func(string) string { return "" }
+	no := false
+	made, err := m.Create(task.Request{Dir: t.TempDir(), Texts: []string{"do a thing"}, Worktree: &no})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, sess := made[0].ID, made[0].Session
+	s := &server{tasks: m, mon: tmux.NewMonitor()}
+	ask := func(q string) map[string]any {
+		v, err := s.waitTasks(httptest.NewRequest("GET", "/api/tasks/wait?"+q, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v.(map[string]any)
+	}
+	if r := ask("ids=" + id + "&hold=0"); r["done"] != false {
+		t.Fatalf("done at once: %v", r)
+	}
+	if r := ask("ids=" + id + ",gone&any=1&hold=0"); r["done"] != true {
+		t.Fatalf("a deleted task counts as ended: %v", r)
+	}
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		m.Sync([]tmux.Session{{Name: sess, Claude: true, Status: "working"}})
+		time.Sleep(50 * time.Millisecond)
+		m.Sync([]tmux.Session{{Name: sess, Claude: true, Status: "idle"}})
+	}()
+	start := time.Now()
+	r := ask("ids=" + id + "&hold=10&pane=%257")
+	if r["done"] != true || time.Since(start) > 3*time.Second {
+		t.Fatalf("not answered when the task finished: %v after %v", r, time.Since(start))
+	}
+	if l := r["tasks"].([]task.Task); len(l) != 1 || l[0].State != task.Review {
+		t.Fatalf("tasks %+v", l)
 	}
 }

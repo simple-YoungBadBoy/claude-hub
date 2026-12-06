@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { liveTasks, sessionProject } from "../tasks";
+import { liveTasks, nestByParent, sessionProject } from "../tasks";
 import type { HubState, Session, Task } from "../types";
 import PushToggle from "./PushToggle";
 import { age, base, ContextBar, shortPath, statusText } from "./SessionBits";
@@ -31,8 +31,13 @@ export function groupSessions(sessions: Session[], tasks?: Task[]) {
     by.set(p, [...(by.get(p) ?? []), s]);
   }
   const order = (a: Session, b: Session) => rank[a.status] - rank[b.status] || b.created - a.created;
-  const groups = [...by.entries()].map(([dir, list]) => ({ dir, list: list.sort(order) }));
-  return groups.sort((a, b) => order(a.list[0], b.list[0]));
+  const groups = [...by.entries()].map(([dir, list]) => {
+    const sorted = list.sort(order);
+    // a task sits under the session that dispatched it
+    const nested = nestByParent(sorted, byName);
+    return { dir, top: sorted[0], list: nested.map((x) => x.s), depth: new Map(nested.map((x) => [x.s.name, x.depth])) };
+  });
+  return groups.sort((a, b) => order(a.top, b.top));
 }
 
 export default function Sidebar(p: Props) {
@@ -49,10 +54,11 @@ export default function Sidebar(p: Props) {
   const tasks = liveTasks(p.tasks);
   const others = p.sessions.filter((s) => !s.claude);
   const keyOf = new Map(groups.flatMap((g) => g.list).map((s, i) => [s.name, i + 1]));
-  const row = (s: Session) => (
+  const row = (s: Session, depth = 0) => (
     <div
       key={s.name}
-      className={`session ${p.active === s.name ? "active" : ""}`}
+      className={`session ${p.active === s.name ? "active" : ""} ${depth ? "child" : ""}`}
+      style={depth ? { marginLeft: depth * 14 } : undefined}
       onClick={() => p.onOpen(s.name)}
       title={`${s.path}\n${s.command}${s.attached ? `\n${s.attached} 个终端已连接` : ""}`}
     >
@@ -136,7 +142,7 @@ export default function Sidebar(p: Props) {
                 ＋
               </button>
             </div>
-            {g.list.map(row)}
+            {g.list.map((s) => row(s, g.depth.get(s.name)))}
           </div>
         ))}
         {others.length > 0 && (
@@ -144,7 +150,7 @@ export default function Sidebar(p: Props) {
             其他 tmux 会话（{others.length}）
           </div>
         )}
-        {others.map(row)}
+        {others.map((s) => row(s))}
       </div>
       {p.hooks.installed < p.hooks.total && p.sessions.some((s) => s.claude) && !p.sessions.some((s) => s.hooked) && (
         <div className="hooks-hint" title="在服务器上运行：~/claude-hub/bin/claude-hub hooks install（或让 Claude 用 hub skill 安装）">

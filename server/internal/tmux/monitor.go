@@ -32,7 +32,23 @@ type Monitor struct {
 	OnTransition func(name, from, to string)
 	// OnTick is called every minute with the number of working sessions.
 	OnTick func(working int)
+
+	waitMu sync.Mutex
+	waits  map[string]*taskWait // by pane id
+	now    func() time.Time     // the clock of waits; tests replace it
 }
+
+// taskWait is a `claude-hub task wait` the hub is serving for a pane.
+type taskWait struct {
+	n     int       // requests being served
+	text  string    // e.g. "等任务：2 个在做"
+	until time.Time // after the last request: still waiting until then
+}
+
+// WaitGrace keeps a session waiting on tasks a little after its last wait
+// request: the client polls again at once, and when the wait is over Claude
+// Code takes a moment to wake the session.
+const WaitGrace = 15 * time.Second
 
 // turn is when a session's current turn started, when its last one ended,
 // and whether the user has looked at it since. Kept in memory only: a
@@ -55,7 +71,51 @@ type reading struct {
 }
 
 func NewMonitor() *Monitor {
-	return &Monitor{kick: make(chan struct{}, 1), status: map[string]string{}, grace: map[string]int{}, reads: map[string]*reading{}, turns: map[string]*turn{}, procs: newProcRecords()}
+	return &Monitor{kick: make(chan struct{}, 1), status: map[string]string{}, grace: map[string]int{}, reads: map[string]*reading{}, turns: map[string]*turn{}, procs: newProcRecords(), waits: map[string]*taskWait{}, now: time.Now}
+}
+
+// WaitTasks marks a pane as waiting on tasks with text while the returned
+// release is not called (and WaitGrace after). A session in that pane shows
+// as working with the text, however long the wait: its background command
+// is no dev server, the hub itself is answering it.
+func (m *Monitor) WaitTasks(pane, text string) (release func()) {
+	m.waitMu.Lock()
+	w := m.waits[pane]
+	if w == nil {
+		w = &taskWait{}
+		m.waits[pane] = w
+	}
+	changed := w.n == 0 && !m.now().Before(w.until) || w.text != text
+	w.n++
+	w.text = text
+	m.waitMu.Unlock()
+	if changed {
+		m.Nudge()
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.waitMu.Lock()
+			defer m.waitMu.Unlock()
+			w.n--
+			w.until = m.now().Add(WaitGrace)
+		})
+	}
+}
+
+// waitText is what a pane waits on ("" if nothing); expired waits are dropped.
+func (m *Monitor) waitText(pane string) string {
+	m.waitMu.Lock()
+	defer m.waitMu.Unlock()
+	w := m.waits[pane]
+	if w == nil {
+		return ""
+	}
+	if w.n <= 0 && !m.now().Before(w.until) {
+		delete(m.waits, pane)
+		return ""
+	}
+	return w.text
 }
 
 // summarize finds each claude session's own transcript and reads its
@@ -237,6 +297,11 @@ func (m *Monitor) poll() {
 			s.Status = "working"
 		} else {
 			m.grace[s.Name] = 0
+		}
+		// waiting on tasks dispatched with `claude-hub task`: a turn in
+		// progress, unless it needs the user meanwhile
+		if w := m.waitText(s.PaneID); w != "" && s.Status != "waiting" && s.Status != "error" && screen != "waiting" {
+			s.Status, s.Activity = "working", w
 		}
 		if screen == "waiting" {
 			s.Prompt = ParsePrompt(scr)

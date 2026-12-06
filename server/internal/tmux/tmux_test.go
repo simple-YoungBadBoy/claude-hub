@@ -120,3 +120,23 @@ func TestSendAndFastEscape(t *testing.T) {
 		t.Fatalf("screen:\n%s", scr)
 	}
 }
+
+func TestPaneSession(t *testing.T) {
+	privateServer(t)
+	name, err := Create("parent", t.TempDir(), "sleep 30")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pane, err := run("display-message", "-p", "-t", "="+name+":", "#{pane_id}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := PaneSession(strings.TrimSpace(pane)); got != name {
+		t.Fatalf("PaneSession(%q) = %q, want %q", pane, got, name)
+	}
+	for _, bad := range []string{"%99999", "", "%", "3", "%1;kill-server", "=" + name + ":", "%-1"} {
+		if got := PaneSession(bad); got != "" {
+			t.Fatalf("PaneSession(%q) = %q, want none", bad, got)
+		}
+	}
+}

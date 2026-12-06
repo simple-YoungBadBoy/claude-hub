@@ -121,6 +121,7 @@ export type Task = {
   text: string;
   title: string;
   session: string;
+  parent?: string; // the session that dispatched it (claude-hub task new)
   worktree?: string;
   worktreePath?: string;
   branch?: string;

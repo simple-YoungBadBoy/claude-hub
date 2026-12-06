@@ -161,3 +161,63 @@ func TestEventForwardsBackgroundWorkOnly(t *testing.T) {
 		t.Fatalf("nothing running: %+v", e)
 	}
 }
+
+func TestDispatchCommandInstall(t *testing.T) {
+	dir := t.TempDir()
+	path := CommandPath(filepath.Join(dir, "settings.json"))
+	if path != filepath.Join(dir, "commands", "dispatch.md") {
+		t.Fatalf("path %s", path)
+	}
+	exe := "/opt/claude hub/bin/claude-hub"
+	msg, err := InstallCommand(path, exe)
+	if err != nil || !strings.Contains(msg, "已安装") {
+		t.Fatalf("install: %q %v", msg, err)
+	}
+	b, _ := os.ReadFile(path)
+	s := string(b)
+	for _, want := range []string{"---\ndescription: ", "\nclaude-hub: dispatch\n", "disable-model-invocation: true",
+		"allowed-tools: Bash(/opt/claude hub/bin/claude-hub task *)", "'/opt/claude hub/bin/claude-hub' task new", "$ARGUMENTS", "run_in_background"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("command lacks %q:\n%s", want, s)
+		}
+	}
+	if !strings.HasPrefix(s, "---\n") || !CommandInstalled(path) {
+		t.Error("frontmatter must open the file")
+	}
+	if n := len([]rune(s)); n > 1600 {
+		t.Errorf("the command is loaded on every use: keep it short (%d chars)", n)
+	}
+	msg, err = InstallCommand(path, exe)
+	if err != nil || !strings.Contains(msg, "已是最新") {
+		t.Fatalf("again: %q %v", msg, err)
+	}
+	msg, err = InstallCommand(path, "/new/claude-hub")
+	if b, _ := os.ReadFile(path); err != nil || !strings.Contains(msg, "已更新") || !strings.Contains(string(b), "/new/claude-hub task") {
+		t.Fatalf("update: %q %v", msg, err)
+	}
+	msg, err = UninstallCommand(path)
+	if _, serr := os.Stat(path); err != nil || !strings.Contains(msg, "已移除") || !os.IsNotExist(serr) {
+		t.Fatalf("uninstall: %q %v %v", msg, err, serr)
+	}
+	if msg, err := UninstallCommand(path); err != nil || msg != "" {
+		t.Fatalf("uninstall twice: %q %v", msg, err)
+	}
+}
+
+func TestForeignDispatchCommandIsLeftAlone(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "commands", "dispatch.md")
+	os.MkdirAll(filepath.Dir(path), 0o700)
+	mine := "---\ndescription: my own dispatch\n---\nclaude-hub: dispatch (in the body, not ours)\n"
+	os.WriteFile(path, []byte(mine), 0o644)
+	msg, err := InstallCommand(path, "/x/claude-hub")
+	if err != nil || !strings.Contains(msg, "没有动它") {
+		t.Fatalf("install: %q %v", msg, err)
+	}
+	msg, err = UninstallCommand(path)
+	if err != nil || !strings.Contains(msg, "没有动它") {
+		t.Fatalf("uninstall: %q %v", msg, err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != mine || CommandInstalled(path) {
+		t.Fatalf("foreign file changed:\n%s", b)
+	}
+}

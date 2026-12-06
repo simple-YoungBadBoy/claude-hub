@@ -54,6 +54,7 @@ if [[ -n $prompt ]]; then             # a prompt on the command line is submitte
   printf 'task: %s\n' "$prompt"
   echo "✻ Working… (esc to interrupt)"
   sleep 3
+  if [[ $prompt == *slow* ]]; then sleep 9; fi   # long enough to watch a wait
   record "${prompt:0:40}" "任务做完了：${prompt:0:20}"
   clear
   echo "finished"

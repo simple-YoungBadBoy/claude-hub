@@ -19,6 +19,53 @@ export function liveTasks(tasks: Task[] | undefined) {
   return m;
 }
 
+/** Live tasks dispatched by a session. */
+export function childTasks(tasks: Task[] | undefined, session: string) {
+  return (tasks ?? []).filter((t) => t.parent === session && t.state !== "ended");
+}
+
+/** "派出了 3 个任务：1 个等你确认，1 个待验收，1 个在做", most urgent first, as the board orders cards. */
+export function childrenLine(kids: Task[]) {
+  if (!kids.length) return "";
+  const n = (f: (t: Task) => boolean) => kids.filter(f).length;
+  const parts = [
+    [n((t) => t.state === "waiting"), "等你确认"],
+    [n((t) => t.state === "review"), "待验收"],
+    [n((t) => t.state === "working" || t.state === "starting"), "在做"],
+  ]
+    .filter(([c]) => c)
+    .map(([c, w]) => `${c} 个${w}`);
+  return `派出了 ${kids.length} 个任务：${parts.join("，")}`;
+}
+
+/**
+ * A group's sessions with each task right after the session that dispatched
+ * it (when that session is in the same list); depth is how far to indent.
+ */
+export function nestByParent<T extends { name: string }>(list: T[], byName: Map<string, Task>) {
+  const names = new Set(list.map((s) => s.name));
+  const parentOf = (s: T) => {
+    const p = byName.get(s.name)?.parent;
+    return p && p !== s.name && names.has(p) ? p : "";
+  };
+  const kids = new Map<string, T[]>();
+  for (const s of list) {
+    const p = parentOf(s);
+    if (p) kids.set(p, [...(kids.get(p) ?? []), s]);
+  }
+  const out: { s: T; depth: number }[] = [];
+  const seen = new Set<string>();
+  const walk = (s: T, depth: number) => {
+    if (seen.has(s.name)) return;
+    seen.add(s.name);
+    out.push({ s, depth });
+    for (const k of kids.get(s.name) ?? []) walk(k, Math.min(depth + 1, 3));
+  };
+  for (const s of list) if (!parentOf(s)) walk(s, 0);
+  for (const s of list) walk(s, 0); // a cycle of parents: shown flat
+  return out;
+}
+
 /** One task per paragraph: a blank line separates them. */
 export function splitTasks(text: string) {
   return text

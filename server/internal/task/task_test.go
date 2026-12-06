@@ -210,7 +210,79 @@ func fakeManager(t *testing.T) (*Manager, *[][]string) {
 		return "cc-" + name, nil
 	}
 	m.Kill = func(string) error { return nil }
+	m.PaneSession = func(pane string) string { // never the real tmux
+		return map[string]string{"%3": "cc-main"}[pane]
+	}
 	return m, &started
+}
+
+// The dispatching session comes from the pane the request names, resolved
+// by the hub; an unknown or malformed pane means no parent.
+func TestParentFromPane(t *testing.T) {
+	repo := newRepo(t)
+	m, _ := fakeManager(t)
+	asked := []string{}
+	resolve := m.PaneSession
+	m.PaneSession = func(p string) string { asked = append(asked, p); return resolve(p) }
+	for _, c := range []struct{ pane, want string }{{"%3", "cc-main"}, {"%99", ""}, {"", ""}, {"cc-main", ""}, {"%3;x", ""}} {
+		made, err := m.Create(Request{Dir: repo, Texts: []string{"Parent check " + c.pane}, Worktree: new(bool), Pane: c.pane})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if made[0].Parent != c.want {
+			t.Errorf("pane %q: parent %q, want %q", c.pane, made[0].Parent, c.want)
+		}
+	}
+	if strings.Join(asked, ",") != "%3,%99" {
+		t.Errorf("only valid pane ids reach tmux: %q", asked)
+	}
+	// the parent follows a rename
+	m.Renamed("cc-main", "cc-lead")
+	if got := m.List(); got[len(got)-1].Parent != "cc-lead" {
+		t.Errorf("after rename: %q", got[len(got)-1].Parent)
+	}
+}
+
+func TestWaitDone(t *testing.T) {
+	cases := []struct {
+		states []string
+		any    bool
+		want   bool
+	}{
+		{[]string{Review, Ended}, false, true},
+		{[]string{Review, Working}, false, false},
+		{[]string{Review, Working}, true, true},
+		{[]string{Waiting, Starting}, true, false},
+		{[]string{Waiting}, false, false}, // waiting on its user is not done
+		{nil, false, true},
+	}
+	for _, c := range cases {
+		if got := WaitDone(c.states, c.any); got != c.want {
+			t.Errorf("WaitDone(%v, %v) = %v", c.states, c.any, got)
+		}
+	}
+}
+
+func TestChangesWakesWaiters(t *testing.T) {
+	m, _ := fakeManager(t)
+	repo := newRepo(t)
+	ch := m.Changes()
+	select {
+	case <-ch:
+		t.Fatal("closed before any change")
+	default:
+	}
+	if _, err := m.Create(Request{Dir: repo, Texts: []string{"wake up"}, Worktree: new(bool)}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ch:
+	default:
+		t.Fatal("a change did not close the channel")
+	}
+	if m.Changes() == ch {
+		t.Fatal("no fresh channel after a change")
+	}
 }
 
 func TestCreateAndPersist(t *testing.T) {

@@ -38,6 +38,7 @@ import (
 	"claudehub/internal/store"
 	"claudehub/internal/sysinfo"
 	"claudehub/internal/task"
+	"claudehub/internal/taskcli"
 	"claudehub/internal/term"
 	"claudehub/internal/tmux"
 	"claudehub/internal/usage"
@@ -83,6 +84,8 @@ func main() {
 		case "hooks":
 			hooksCmd(os.Args[2:])
 			return
+		case "task": // dispatch and follow tasks from a shell (see taskcli)
+			os.Exit(taskcli.Main(os.Args[2:]))
 		}
 	}
 	home, _ := os.UserHomeDir()
@@ -165,6 +168,7 @@ func main() {
 	s.tasks.ConfigFile = claudeConfigFile()
 	s.tasks.OnChange = func(l []task.Task) { s.hub.Publish("tasks", l) }
 	s.tasks.Sessions = s.mon.Sessions
+	s.tasks.PaneSession = tmux.PaneSession
 	go s.tasks.Run(time.Duration(max(*taskGitMs, 500))*time.Millisecond, nil)
 
 	s.mon.OnList = func(l []tmux.Session) {
@@ -280,7 +284,8 @@ func logRequests(h http.Handler) http.Handler {
 		h.ServeHTTP(sw, r)
 		d := time.Since(start)
 		write := r.Method != http.MethodGet && r.URL.Path != "/api/hook"
-		if write || sw.code >= 400 || d > 2*time.Second {
+		slow := d > 2*time.Second && r.URL.Path != "/api/tasks/wait" // a long poll
+		if write || sw.code >= 400 || slow {
 			log.Printf("%s %s %s %d %s", r.RemoteAddr, r.Method, r.URL.Path, sw.code, d.Round(time.Millisecond))
 		}
 	})
@@ -639,6 +644,11 @@ func (s *server) routes(mux *http.ServeMux) {
 		}
 		return map[string]any{"tasks": made}, nil
 	}))
+	mux.HandleFunc("GET /api/tasks", s.api(func(r *http.Request) (any, error) {
+		return map[string]any{"tasks": s.tasks.List()}, nil
+	}))
+	// `claude-hub task wait`: a long poll on some tasks
+	mux.HandleFunc("GET /api/tasks/wait", s.api(s.waitTasks))
 	mux.HandleFunc("POST /api/tasks/{id}/finish", s.api(func(r *http.Request) (any, error) {
 		var body struct{ Clean bool }
 		if err := decode(r, &body); err != nil {
@@ -925,6 +935,120 @@ func (s *server) events(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// waitTasks answers one long poll of `claude-hub task wait`: the tasks named
+// in ids, once the wait is over (all finished, or with any=1 one of them) or
+// after hold seconds (at most 30), whichever comes first. With pane (the
+// waiting Claude's $TMUX_PANE) that session shows as working on "等任务"
+// while it is being answered.
+func (s *server) waitTasks(r *http.Request) (any, error) {
+	q := r.URL.Query()
+	var ids []string
+	for _, id := range strings.Split(q.Get("ids"), ",") {
+		if id = strings.TrimSpace(id); id != "" && len(ids) < 64 {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, errors.New("没有要等的任务")
+	}
+	anyOne := q.Get("any") == "1"
+	hold, _ := strconv.Atoi(q.Get("hold"))
+	hold = min(max(hold, 0), 30)
+	deadline := time.NewTimer(time.Duration(hold) * time.Second)
+	defer deadline.Stop()
+	pane := q.Get("pane")
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
+	for {
+		changes := s.tasks.Changes()
+		picked, states := pickTasks(s.tasks.List(), ids)
+		if task.ValidPane(pane) {
+			next := s.mon.WaitTasks(pane, waitText(states))
+			if release != nil {
+				release()
+			}
+			release = next
+		}
+		if task.WaitDone(states, anyOne) {
+			return s.waitAnswer(picked, true), nil
+		}
+		select {
+		case <-changes:
+		case <-deadline.C:
+			return s.waitAnswer(picked, false), nil
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		}
+	}
+}
+
+// pickTasks finds the tasks with these ids, in that order; one that is gone
+// (its record deleted) counts as ended.
+func pickTasks(all []task.Task, ids []string) ([]task.Task, []string) {
+	by := map[string]task.Task{}
+	for _, t := range all {
+		by[t.ID] = t
+	}
+	var out []task.Task
+	var states []string
+	for _, id := range ids {
+		t, ok := by[id]
+		if !ok {
+			t = task.Task{ID: id, State: task.Ended, Last: "（这个任务的记录已经删掉了）"}
+		}
+		out = append(out, t)
+		states = append(states, t.State)
+	}
+	return out, states
+}
+
+// waitText is what a waiting session shows: "等任务：2 个在做，1 个待验收".
+func waitText(states []string) string {
+	n := map[string]int{}
+	for _, st := range states {
+		n[st]++
+	}
+	var parts []string
+	if c := n[task.Waiting]; c > 0 {
+		parts = append(parts, fmt.Sprintf("%d 个等你确认", c))
+	}
+	if c := n[task.Working] + n[task.Starting]; c > 0 {
+		parts = append(parts, fmt.Sprintf("%d 个在做", c))
+	}
+	if c := n[task.Review] + n[task.Ended]; c > 0 {
+		parts = append(parts, fmt.Sprintf("%d 个做完了", c))
+	}
+	return "等任务：" + strings.Join(parts, "，")
+}
+
+// waitAnswer is the reply to a wait: the tasks, and for those waiting on
+// their user what the session is asking.
+func (s *server) waitAnswer(list []task.Task, done bool) map[string]any {
+	asks := map[string]string{}
+	sessions := s.mon.Sessions()
+	for _, t := range list {
+		if t.State != task.Waiting {
+			continue
+		}
+		for _, x := range sessions {
+			if x.Name != t.Session {
+				continue
+			}
+			switch {
+			case x.Prompt != nil && x.Prompt.Question != "":
+				asks[t.ID] = x.Prompt.Question
+			case x.Activity != "":
+				asks[t.ID] = x.Activity
+			}
+		}
+	}
+	return map[string]any{"done": done, "tasks": list, "asks": asks}
+}
+
 // ---- hooks ----
 
 func (s *server) hooksInfo() map[string]any {
@@ -957,6 +1081,15 @@ func hooksCmd(args []string) {
 		if backup != "" {
 			fmt.Printf("原文件备份：%s\n", backup)
 		}
+		exe, err := hooks.Executable()
+		if err != nil {
+			log.Fatal(err)
+		}
+		msg, err := hooks.InstallCommand(hooks.CommandPath(path), exe)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(msg)
 		fmt.Println("新开的 Claude 会话立即生效；已在运行的会话需要重启 claude 才会加载。")
 	case "uninstall":
 		backup, err := hooks.Uninstall(path)
@@ -967,9 +1100,21 @@ func hooksCmd(args []string) {
 		if backup != "" {
 			fmt.Printf("原文件备份：%s\n", backup)
 		}
+		msg, err := hooks.UninstallCommand(hooks.CommandPath(path))
+		if err != nil {
+			log.Fatal(err)
+		}
+		if msg != "" {
+			fmt.Println(msg)
+		}
 	case "status":
 		n, total := hooks.Installed(path)
 		fmt.Printf("%s: Claude Hub hooks %d/%d\n", path, n, total)
+		if cp := hooks.CommandPath(path); hooks.CommandInstalled(cp) {
+			fmt.Printf("%s: /dispatch 已安装\n", cp)
+		} else {
+			fmt.Printf("%s: /dispatch 没装（hooks install 会装上）\n", cp)
+		}
 	default:
 		fmt.Println("用法: claude-hub hooks install|uninstall|status")
 		os.Exit(2)

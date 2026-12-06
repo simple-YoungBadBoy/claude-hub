@@ -432,6 +432,11 @@ select { background: var(--bg); color: var(--text); border: 1px solid var(--line
 .task-where > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-branch { color: var(--accent2); font-family: "SF Mono", Menlo, monospace; font-size: 11.5px; }
 .task-full { padding: 0 6px; font-size: 11.5px; border: 0; color: var(--muted); text-decoration: underline; }
+.task-parent { padding: 0 4px; font-size: 11.5px; border: 0; color: var(--accent2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+button.task-parent:hover { text-decoration: underline; }
+.task-children { color: var(--accent2); font-weight: 550; margin: 2px 0; }
+.session.child { position: relative; }
+.session.child::before { content: ""; position: absolute; left: -8px; top: 6px; bottom: 6px; border-left: 2px solid var(--line); }
 .task-text { margin: 2px 0; padding: 6px 8px; background: var(--panel2); border-radius: 6px; white-space: pre-wrap; word-break: break-word; font: inherit; font-size: 12.5px; max-height: 14em; overflow-y: auto; }
 .task-git { color: var(--text); font-variant-numeric: tabular-nums; }
 .task-actions { display: flex; flex-direction: column; gap: 6px; margin: 4px -12px 0; padding: 8px 12px 2px; border-top: 1px solid var(--line); }

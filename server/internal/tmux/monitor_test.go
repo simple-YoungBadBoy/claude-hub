@@ -122,3 +122,68 @@ func TestAnswerOnlyOffersKeys(t *testing.T) {
 		}
 	}
 }
+
+// A session whose `claude-hub task wait` the hub is serving works, with
+// the wait as its activity, for as long as the wait lasts (no ShellWait
+// cut-off), then a little longer (WaitGrace), and finishes once.
+func TestWaitTasksKeepsSessionWorking(t *testing.T) {
+	privateServer(t)
+	name, err := Create("dispatcher", t.TempDir(), "sleep 60")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewMonitor()
+	m.Hooks = NewHookTracker()
+	clock := time.Now()
+	m.now = func() time.Time { return clock }
+	m.Hooks.now = func() time.Time { return clock }
+	var trs []string
+	m.OnTransition = func(n, from, to string) { trs = append(trs, from+">"+to) }
+	get := func() Session {
+		m.poll()
+		for _, s := range m.Sessions() {
+			if s.Name == name {
+				return s
+			}
+		}
+		t.Fatal("session not listed")
+		return Session{}
+	}
+	s := get()
+	if s.Status != "idle" {
+		t.Fatalf("status %q, want idle", s.Status)
+	}
+	pane := s.PaneID
+	// the turn ends with the wait running in the background
+	m.Hooks.Apply(HookEvent{Pane: pane, Event: "UserPromptSubmit", Session: "x"})
+	release := m.WaitTasks(pane, "等任务：2 个在做")
+	m.Hooks.Apply(HookEvent{Pane: pane, Event: "Stop", BgShells: []string{"b1"}})
+	if s := get(); s.Status != "working" || s.Activity != "等任务：2 个在做" {
+		t.Fatalf("waiting: %q %q", s.Status, s.Activity)
+	}
+	clock = clock.Add(ShellWait + time.Hour) // far past the cut-off for background shells
+	if s := get(); s.Status != "working" || s.Activity != "等任务：2 个在做" {
+		t.Fatalf("an hour later: %q %q", s.Status, s.Activity)
+	}
+	release2 := m.WaitTasks(pane, "等任务：1 个在做，1 个待验收") // the client's next poll
+	release()
+	if s := get(); s.Activity != "等任务：1 个在做，1 个待验收" {
+		t.Fatalf("text not updated: %q", s.Activity)
+	}
+	release2()
+	release2() // harmless twice
+	clock = clock.Add(WaitGrace / 2)
+	if s := get(); s.Status != "working" {
+		t.Fatalf("within the grace: %q", s.Status)
+	}
+	clock = clock.Add(WaitGrace)
+	if s := get(); s.Status != "idle" || s.Unread != true {
+		t.Fatalf("after the wait: %q unread=%v", s.Status, s.Unread)
+	}
+	if len(trs) != 2 || trs[0] != "idle>working" || trs[1] != "working>idle" {
+		t.Fatalf("transitions %v, want one turn", trs)
+	}
+	if len(m.waits) != 0 {
+		t.Fatalf("expired wait kept: %v", m.waits)
+	}
+}
