@@ -757,7 +757,7 @@ export default function Terminal({ session, info, visible, docked, onToast, onPa
         <div className="term-box" ref={box} />
         {insp && (
           <Suspense fallback={<div className="inspector insp-loading">加载中…</div>}>
-            <Inspector session={session} status={info?.status ?? ""} active={visible} tab={insp} file={inspFile} onTab={setInsp} onClose={() => setInsp(null)} />
+            <Inspector session={session} status={info?.status ?? ""} active={visible} tab={insp} file={inspFile} onTab={setInsp} onClose={() => setInsp(null)} onToast={onToast} />
           </Suspense>
         )}
       </div>

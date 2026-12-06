@@ -306,16 +306,49 @@ func (s *server) authed(r *http.Request) bool {
 	return subtle.ConstantTimeCompare([]byte(tok), []byte(s.token)) == 1
 }
 
+// allowed checks what every API route requires: the token, and the custom
+// header on writes (blocks cross-site form posts). It answers a refused
+// request itself.
+func (s *server) allowed(w http.ResponseWriter, r *http.Request) bool {
+	if !s.authed(r) {
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		return false
+	}
+	if r.Method != http.MethodGet && r.Header.Get("X-Hub") != "1" {
+		http.Error(w, `{"error":"missing X-Hub header"}`, http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
+// stream wraps a read-only handler that writes its own (non-JSON) body; it
+// has the same checks as api, and errors are answered as JSON.
+func (s *server) stream(fn func(w http.ResponseWriter, r *http.Request) error) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.allowed(w, r) {
+			return
+		}
+		if err := fn(w, r); err != nil {
+			log.Printf("%s %s: %v", r.Method, r.URL.Path, err)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			b, _ := json.Marshal(map[string]string{"error": err.Error()})
+			code := http.StatusBadRequest
+			if errors.Is(err, workspace.ErrOutside) {
+				code = http.StatusForbidden
+			}
+			w.WriteHeader(code)
+			w.Write(append(b, '\n'))
+		}
+	}
+}
+
 // api wraps a JSON handler: auth, a custom header on writes (blocks
 // cross-site form posts), JSON in/out.
 func (s *server) api(fn func(r *http.Request) (any, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.authed(r) {
-			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-			return
-		}
-		if r.Method != http.MethodGet && r.Header.Get("X-Hub") != "1" {
-			http.Error(w, `{"error":"missing X-Hub header"}`, http.StatusForbidden)
+		if !s.allowed(w, r) {
 			return
 		}
 		v, err := fn(r)
@@ -508,6 +541,16 @@ func (s *server) routes(mux *http.ServeMux) {
 			return nil, err
 		}
 		return workspace.Read(cwd, r.URL.Query().Get("path"))
+	}))
+	// a file's bytes: images and PDFs inline (decided by content), anything
+	// else as a download; see workspace.ServeRaw for the safeguards
+	mux.HandleFunc("GET /api/sessions/{name}/raw", s.stream(func(w http.ResponseWriter, r *http.Request) error {
+		cwd, _, err := s.locate(r)
+		if err != nil {
+			return err
+		}
+		q := r.URL.Query()
+		return workspace.ServeRaw(w, r, cwd, q.Get("path"), q.Get("download") == "1")
 	}))
 	mux.HandleFunc("GET /api/sessions/{name}/complete", s.api(func(r *http.Request) (any, error) {
 		cwd, _, err := s.locate(r)

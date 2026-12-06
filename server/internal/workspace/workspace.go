@@ -41,6 +41,8 @@ type View struct {
 	Size      int64   `json:"size"`
 	Truncated bool    `json:"truncated,omitempty"`
 	Entries   []Entry `json:"entries,omitempty"`
+	Media     string  `json:"media,omitempty"` // a type the raw route shows inline (image or PDF)
+	Mod       int64   `json:"mod,omitempty"`   // unix ms of the last change, to refetch a preview
 }
 
 var ErrOutside = errors.New("只能查看会话工作目录里的文件")
@@ -112,6 +114,7 @@ func Read(root, rel string) (*View, error) {
 			data = data[:len(data)-1]
 		}
 	}
+	v.Media, v.Mod = inlineType(data), fi.ModTime().UnixMilli()
 	if isBinary(data) {
 		v.Binary = true
 		return v, nil

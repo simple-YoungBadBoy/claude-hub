@@ -1,11 +1,14 @@
 package main
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"claudehub/internal/workspace"
 )
 
 func TestCheckOrigin(t *testing.T) {
@@ -82,5 +85,50 @@ func TestPruneUploads(t *testing.T) {
 	}
 	if _, err := os.Stat(gone); !os.IsNotExist(err) {
 		t.Error("emptied folder kept")
+	}
+}
+
+func TestStreamAuth(t *testing.T) {
+	s := &server{token: "secret-token"}
+	called := false
+	h := s.stream(func(w http.ResponseWriter, r *http.Request) error {
+		called = true
+		w.Write([]byte("bytes"))
+		return nil
+	})
+	for _, c := range []struct {
+		name, cookie, bearer string
+		ok                   bool
+	}{
+		{"no token", "", "", false},
+		{"wrong cookie", "nope", "", false},
+		{"cookie", "secret-token", "", true},
+		{"bearer", "", "secret-token", true},
+	} {
+		called = false
+		r := httptest.NewRequest("GET", "/api/sessions/x/raw?path=a.png", nil)
+		if c.cookie != "" {
+			r.AddCookie(&http.Cookie{Name: cookieName, Value: c.cookie})
+		}
+		if c.bearer != "" {
+			r.Header.Set("Authorization", "Bearer "+c.bearer)
+		}
+		w := httptest.NewRecorder()
+		h(w, r)
+		if called != c.ok {
+			t.Errorf("%s: handler called = %v", c.name, called)
+		}
+		if !c.ok && w.Code != http.StatusUnauthorized {
+			t.Errorf("%s: status %d", c.name, w.Code)
+		}
+	}
+	// errors are answered as JSON, a path outside the folder as 403
+	h = s.stream(func(w http.ResponseWriter, r *http.Request) error { return workspace.ErrOutside })
+	r := httptest.NewRequest("GET", "/api/sessions/x/raw?path=../x", nil)
+	r.Header.Set("Authorization", "Bearer secret-token")
+	w := httptest.NewRecorder()
+	h(w, r)
+	if w.Code != http.StatusForbidden || w.Header().Get("Content-Type") != "application/json" || w.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Errorf("outside: %d %v", w.Code, w.Header())
 	}
 }

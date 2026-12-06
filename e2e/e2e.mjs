@@ -514,6 +514,86 @@ try {
   const badSha = await api(`/api/sessions/${encodeURIComponent(name)}/commit?sha=${encodeURIComponent("HEAD~1")}`);
   assert(badSha.error, "commit diff only for a hex commit id");
 
+  log("± 改动 notes: tap diff lines, write notes, they survive a reload");
+  const initShort = git("rev-parse", "--short", "HEAD").trim();
+  writeFileSync(join(data, "README.md"), "# 说明\n\n新的一行\n"); // line 3: 第一行 removed, 新的一行 added
+  await page.click('.git > .git-file .git-row:has-text("README.md")'); // close, then reopen for the new diff
+  await page.click('.git > .git-file .git-row:has-text("README.md")');
+  const fileDiff = page.locator(".git > .git-file .diff");
+  await fileDiff.locator('.del:has-text("-第一行")').waitFor({ timeout: 5000 });
+  await fileDiff.locator('.del:has-text("-第一行")').click();
+  const noteBox = page.locator(".note.editing textarea");
+  await noteBox.waitFor();
+  assert((await page.locator(".note.editing .note-head").innerText()).includes("README.md:3（已删除的行）"), "a removed line takes the old file's number");
+  await page.keyboard.type("为什么删掉？");
+  await noteBox.evaluate((el) => el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })));
+  await page.keyboard.press("Enter");
+  assert(await noteBox.isVisible(), "Enter during IME composition does not save the note");
+  await noteBox.evaluate((el) => el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })));
+  await page.waitForTimeout(150);
+  await noteBox.fill("为什么删掉？");
+  await page.keyboard.press("Enter");
+  await fileDiff.locator('.note .note-text:has-text("为什么删掉？")').waitFor();
+  await fileDiff.locator('.add:has-text("+新的一行")').click();
+  await page.keyboard.type("这里应该用 useMemo");
+  await page.keyboard.press("Shift+Enter");
+  await page.keyboard.type("第二行说明");
+  await page.keyboard.press("Enter");
+  await fileDiff.locator('.note:has-text("README.md:3") .note-text:has-text("第二行说明")').waitFor();
+  assert((await fileDiff.locator(".add.noted .ln").innerText()) === "3", "the added line shows its new line number");
+  // a note on the commit's diff names the commit
+  const commitDiff = page.locator(".commits .diff");
+  await commitDiff.locator('.add:has-text("+第一行")').click();
+  await page.keyboard.type("提交里的这一行");
+  await page.keyboard.press("Enter");
+  await commitDiff.locator('.note:has-text("README.md:3") .note-text:has-text("提交里的这一行")').waitFor();
+  await page.waitForSelector('.tray-head:has-text("3 条批注")');
+  await page.reload();
+  await until(async () => (await page.locator(".conn-open").count()) > 0, "terminal back after reload");
+  await page.click(".insp-toggle");
+  await page.click('.insp-tabs button:has-text("改动")');
+  await page.waitForSelector('.tray-head:has-text("3 条批注")', { timeout: 5000 });
+  await page.click('.tray-note:has-text("为什么删掉？")'); // opens that file's diff at the note
+  await page.waitForSelector('.git > .git-file .diff .note .note-text:has-text("为什么删掉？")');
+  await page.fill(".tray-summary", "整体看着不错");
+  await page.locator(".insp-body").evaluate((el) => (el.scrollTop = 0)); // the tray is at the top
+  await page.screenshot({ path: join(out, "1g-review-tray.png") });
+  await page.click(".theme-btn");
+  await page.waitForTimeout(300);
+  await page.screenshot({ path: join(out, "6-light-review-tray.png") });
+  await page.click(".theme-btn");
+
+  log("± 改动 notes: not sent while Claude waits on a question");
+  await api(`${sessionPath}/send`, { text: "hask" });
+  await page.waitForSelector('.tray-why:has-text("等你回答")', { timeout: 10000 });
+  assert(await page.locator('.tray button.primary:has-text("发给 Claude")').isDisabled(), "send disabled while waiting");
+  await until(async () => !(await api(`${sessionPath}/answer`, { key: "3" })).error, "question answered");
+  await until(() => screen(name).includes("answered: 3"), "answer reached the session");
+  await page.waitForSelector(".tray-why", { state: "detached", timeout: 10000 });
+
+  log("± 改动 notes: sent to Claude as one plain-text message, then cleared");
+  await page.click('.tray button.primary:has-text("发给 Claude")');
+  await page.waitForSelector('.toast:has-text("已把 3 条批注发给 Claude")', { timeout: 10000 });
+  await page.waitForSelector(".tray", { state: "detached" });
+  assert((await page.evaluate((n) => localStorage.getItem("hub.review." + n), name)) === null, "sent notes forgotten");
+  const history = () => tmux("capture-pane", "-p", "-J", "-S", "-200", "-t", `=${name}:`);
+  await until(() => history().includes("got: 整体：整体看着不错"), "summary reached the session");
+  await until(() => history().includes("提交里的这一行"), "all notes reached the session");
+  const sent = history();
+  for (const want of [
+    "got: 请按下面的批注修改（我在审阅改动时写的）：",
+    "got: 1. README.md:3（已删除的行）",
+    "got:    > 第一行",
+    "got:    为什么删掉？",
+    "got: 2. README.md:3",
+    "got:    > 新的一行",
+    "got:    这里应该用 useMemo",
+    "got:    第二行说明",
+    `got: 3. README.md:3（提交 ${initShort}）`,
+  ]) {
+    assert(sent.includes(want), `message has ${JSON.stringify(want)}`);
+  }
+
   log("📁 文件: browse the directory, Markdown rendered, never outside it");
   await page.click('.insp-tabs button:has-text("文件")');
   await page.click('.dir-row:has-text("README.md")');
@@ -525,6 +605,37 @@ try {
   assert(esc.error && !esc.text, "file outside the session directory refused");
   const tok = await api(`/api/sessions/${encodeURIComponent(name)}/diff?path=${encodeURIComponent("--output=/tmp/x")}`);
   assert(tok.error, "diff only for files git reports");
+
+  log("📁 文件: images preview, other files only download, nothing outside the folder");
+  writeFileSync(join(data, "shot.png"), readFileSync(join(root, "web", "public", "icon-512.png")));
+  writeFileSync(join(data, "logo.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><script>alert(1)</script></svg>\n');
+  await page.click('.crumbs button:has-text("工作目录")');
+  await page.click('.dir-row:has-text("shot.png")');
+  await page.waitForSelector(".file-img img");
+  await until(async () => (await page.locator(".file-img img").evaluate((el) => el.naturalWidth)) > 0, "image preview loaded");
+  await page.waitForSelector('.file-img .file-meta:has-text("512 × 512")');
+  assert(await page.locator('.crumbs a.btn[download]:has-text("下载")').count(), "a download button for the file");
+  await page.screenshot({ path: join(out, "1h-inspect-image.png") });
+  await page.click(".theme-btn");
+  await page.waitForTimeout(300);
+  await page.screenshot({ path: join(out, "6-light-inspect-image.png") });
+  await page.click(".theme-btn");
+  await page.click('.crumbs button:has-text("工作目录")');
+  await page.click('.dir-row:has-text("logo.svg")');
+  await page.waitForSelector('.file-text:has-text("<script>")'); // shown as source, never as a picture
+  assert(!(await page.locator(".file img, .file svg, .file iframe").count()), "SVG not rendered");
+  const svgHref = await page.locator('.crumbs a.btn[download]').getAttribute("href");
+  const authed = { headers: { Authorization: `Bearer ${token}` } };
+  const svgRes = await fetch(base + svgHref, authed);
+  assert(svgRes.ok && svgRes.headers.get("content-type") === "application/octet-stream", "SVG served as bytes");
+  assert(svgRes.headers.get("content-disposition").startsWith("attachment"), "SVG is a download");
+  assert(svgRes.headers.get("content-security-policy").includes("sandbox") && svgRes.headers.get("x-content-type-options") === "nosniff", "SVG sandboxed, no sniffing");
+  const rawURL = (p) => `${base}/api/sessions/${encodeURIComponent(name)}/raw?path=${encodeURIComponent(p)}`;
+  const pngRes = await fetch(rawURL("shot.png"), authed);
+  assert(pngRes.headers.get("content-type") === "image/png" && pngRes.headers.get("x-content-type-options") === "nosniff", "image served inline");
+  assert((await fetch(rawURL("shot.png"))).status === 401, "raw needs the token");
+  const outside = await fetch(rawURL("../../etc/passwd"), authed);
+  assert(outside.status === 403 && !(await outside.text()).includes("root:"), "raw refuses paths outside the folder");
   await page.click(".insp-close");
   await page.waitForSelector(".inspector", { state: "detached" });
 
@@ -881,6 +992,30 @@ try {
     const ib = await m.locator(".inspector").boundingBox();
     assert(ib.width >= 380, `inspector full width on the phone (${ib.width})`);
     await m.screenshot({ path: join(out, "5-phone-inspect.png") });
+    log("phone: a note written with the buttons, the tray, clearing takes a second tap; an image preview");
+    await m.tap('.insp-tabs button:has-text("改动")');
+    await m.tap('.git > .git-file .git-row:has-text("README.md")');
+    await m.locator('.git > .git-file .diff .del:has-text("-第一行")').tap();
+    await m.locator(".note.editing textarea").fill("手机上写的批注");
+    await m.tap('.note.editing button.primary:has-text("保存")');
+    await m.waitForSelector('.note .note-text:has-text("手机上写的批注")');
+    await m.waitForSelector('.tray-head:has-text("1 条批注")');
+    const rw = await m.evaluate(() => [document.documentElement.scrollWidth, innerWidth]);
+    assert(rw[0] <= rw[1], `review fits the phone width (${rw})`);
+    const nb = await m.locator(".diff .note").boundingBox();
+    assert(nb.x >= 0 && nb.x + nb.width <= 391, `note box within the screen (${JSON.stringify(nb)})`);
+    await m.screenshot({ path: join(out, "5-phone-review.png") });
+    await m.tap('.tray-actions button:has-text("清空")');
+    await m.waitForSelector('.tray-actions button.armed:has-text("再点一次")');
+    assert(await m.locator(".tray").count(), "the first tap only asks");
+    await m.tap(".tray-actions button.armed");
+    await m.waitForSelector(".tray", { state: "detached" });
+    await m.tap('.insp-tabs button:has-text("文件")');
+    await m.tap('.dir-row:has-text("shot.png")');
+    await until(async () => (await m.locator(".file-img img").evaluate((el) => el.naturalWidth)) > 0, "image preview on the phone");
+    const iw = await m.locator(".file-img img").boundingBox();
+    assert(iw.width <= 390, `image fitted to the screen (${iw.width})`);
+    await m.screenshot({ path: join(out, "5-phone-image.png") });
     await m.tap(".insp-close");
     await m.tap('nav.tabs button:has-text("麻将")');
     await m.waitForSelector(".mj-hand .tile");
