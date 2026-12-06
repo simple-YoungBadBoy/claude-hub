@@ -147,6 +147,49 @@ export type HubState = {
   hooks: { installed: number; total: number; lastEvent?: number; statusLine?: boolean };
   limits?: LimitState; // missing in a state cached by an older version
   previews?: Preview[]; // missing in a state cached by an older version
+  upgrade?: UpgradeStatus | null; // missing in a state cached by an older version
+};
+
+/** 一键升级: the checkout the hub was deployed from, and the last upgrade. */
+export type UpgradeJob = {
+  state: "running" | "ok" | "failed";
+  from: string;
+  fromVersion: string;
+  to: string;
+  toTag?: string;
+  commits: number;
+  started: number; // unix ms
+  ended?: number;
+  exit?: number;
+  version?: string;
+  message?: string;
+  log?: string;
+  seen?: boolean;
+};
+export type UpgradeStatus = {
+  enabled: boolean;
+  reason?: string;
+  repo?: string;
+  version: string;
+  running?: string;
+  build: string;
+  branch?: string;
+  upstream?: string;
+  head?: string;
+  behind: number;
+  ahead: number;
+  dirty: boolean;
+  commits?: { hash: string; subject: string }[];
+  tag?: string;
+  undeployed: boolean;
+  new: boolean;
+  checkedAt?: number; // unix ms
+  checkError?: string;
+  checking?: boolean;
+  can: boolean;
+  refusal?: string;
+  manual?: string[];
+  job?: UpgradeJob;
 };
 
 /** A dev server on the server, proxied by the hub on a port of its own. */

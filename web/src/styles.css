@@ -875,3 +875,35 @@ button.term-title:hover:not(:disabled) { background: var(--panel2); }
   .preview-panel { left: 6px; right: 6px; width: auto; top: 4px; }
   .pv-form input { font-size: 16px; } /* iOS zooms into smaller inputs */
 }
+
+/* ---- 版本与更新 (bottom of 用量) and the upgrade bar ---- */
+.upgrade-bar { display: flex; align-items: center; gap: 10px; padding: 6px 12px; background: var(--panel2); border-bottom: 1px solid var(--line); font-size: 12.5px; animation: fade .2s; }
+.upgrade-bar span { flex: 1; min-width: 0; }
+.upgrade-bar button { padding: 3px 10px; font-size: 12px; }
+.upgrade-bar.ok { border-bottom-color: var(--green); }
+.upgrade-bar.failed { background: var(--danger-bg); border-bottom-color: var(--danger-line); }
+.up-dot { position: absolute; top: 4px; right: 4px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+.usage-block.upgrade { border-top: 1px solid var(--line); padding-top: 14px; }
+.usage-wait { min-height: 120px; display: flex; align-items: center; justify-content: center; color: var(--muted); }
+.up-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.up-head .up-ver { min-width: 0; overflow-wrap: anywhere; }
+.up-head .up-checked { flex: 1; }
+.upgrade code { font-size: 12px; overflow-wrap: anywhere; }
+.up-latest { margin: 10px 0 0; color: var(--green); }
+.up-new { margin: 10px 0 0; }
+.up-commits { margin: 6px 0 0; padding-left: 18px; font-size: 13px; max-height: 260px; overflow-y: auto; }
+.up-commits li { margin: 2px 0; overflow-wrap: anywhere; }
+.up-commits code { color: var(--muted); margin-right: 4px; }
+.up-act { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
+.up-act span { flex: 1; min-width: 200px; }
+.up-refusal { margin: 10px 0 0; padding: 8px 10px; border-radius: 8px; background: var(--danger-bg); border: 1px solid var(--danger-line); font-size: 13px; }
+.up-err { color: var(--red); margin: 8px 0 0; overflow-wrap: anywhere; }
+.up-job { margin-top: 10px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); font-size: 13px; display: flex; flex-direction: column; gap: 8px; }
+.up-job.ok { flex-direction: row; align-items: center; justify-content: space-between; border-color: var(--green); }
+.up-job.failed { border-color: var(--danger-line); background: var(--danger-bg); }
+.up-job-head { display: flex; align-items: flex-start; gap: 10px; justify-content: space-between; }
+.up-log { margin: 8px 0 0; padding: 8px 10px; max-height: 240px; overflow: auto; background: var(--panel2); color: var(--log); border-radius: 6px; font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 700px) {
+  .up-dot { top: 2px; right: 22%; }
+  .up-act span { min-width: 0; flex-basis: 100%; }
+}

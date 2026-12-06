@@ -8,5 +8,7 @@ export GOPATH=$PWD/.gopath GOMODCACHE=$PWD/.gopath/pkg/mod GOCACHE=$PWD/.gocache
 (cd web && npm ci --no-audit --no-fund --loglevel=error && npx tsc --noEmit && npx vite build --logLevel warn)
 touch server/webdist/.keep   # vite empties the dir; keep the tracked placeholder
 VERSION=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
-(cd server && go build -ldflags "-X main.Version=$VERSION" -o ../bin/claude-hub .)
+COMMIT=$(git rev-parse --verify -q HEAD 2>/dev/null || true) # 一键升级 compares it with the checkout
+(cd server && go build -ldflags "-X main.Version=$VERSION -X main.Commit=$COMMIT" -o ../bin/claude-hub .)
+printf '%s\n' "$PATH" > bin/build-path   # 一键升级 builds with the PATH that worked here (nvm, a Go outside /usr/bin)
 echo "built bin/claude-hub $VERSION"

@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, connectEvents, onUnauthorized, Unauthorized } from "./api";
-import type { HubState, LimitState, MahjongView, PetState, PokerView, Preview, Session, Task } from "./types";
+import type { HubState, LimitState, MahjongView, PetState, PokerView, Preview, Session, Task, UpgradeStatus } from "./types";
 import { LIMIT_WARN, live, pctText, resetText } from "./limits";
 import { liveTasks, projectOf, sessionProject } from "./tasks";
 import { chime, notify } from "./notify";
@@ -73,6 +73,15 @@ export default function App() {
   const [drawer, setDrawer] = useState(false); // phone: session list slides in
   const [toasts, setToasts] = useState<Toast[]>([]);
   const viewRef = useRef({ tab, active });
+  // the build of the server this page was loaded from: when another build
+  // answers (after an upgrade), this page's code is stale
+  const bootBuild = useRef("");
+  const [stale, setStale] = useState("");
+  const seeBuild = useCallback((u?: UpgradeStatus | null) => {
+    if (!u?.build) return;
+    if (!bootBuild.current) bootBuild.current = u.build;
+    else if (u.build !== bootBuild.current) setStale(u.version);
+  }, []);
   const ctxAlerted = useRef<Record<string, boolean>>({});
   viewRef.current = { tab, active };
 
@@ -135,6 +144,7 @@ export default function App() {
     if (auth !== "checking") return;
     api<HubState>("/api/state")
       .then((s) => {
+        seeBuild(s.upgrade);
         setSt(s);
         setAuth("ok");
       })
@@ -147,7 +157,12 @@ export default function App() {
     const ev = connectEvents((type, data) => {
       switch (type) {
         case "state":
+          seeBuild((data as HubState).upgrade);
           setSt(data as HubState);
+          break;
+        case "upgrade":
+          seeBuild(data as UpgradeStatus);
+          setSt((s) => (s ? { ...s, upgrade: data as UpgradeStatus } : s));
           break;
         case "sessions": {
           const list = data as Session[];
@@ -287,6 +302,19 @@ export default function App() {
     setDrawer(false);
   };
 
+  // 用量 → 版本与更新
+  const showUpgrade = () => {
+    setTab("usage");
+    setDrawer(false);
+    let n = 0;
+    const find = () => {
+      const el = document.getElementById("upgrade");
+      if (el) el.scrollIntoView({ block: "start", behavior: "smooth" });
+      else if (++n < 30) setTimeout(find, 100);
+    };
+    setTimeout(find, 50);
+  };
+
   const toggleTheme = () => {
     const t = theme === "light" ? "dark" : "light";
     applyThemeChoice(t);
@@ -355,6 +383,17 @@ export default function App() {
       const i = recent.indexOf(n);
       return i < 0 ? 999 : i;
     };
+    const up = st.upgrade;
+    if (up?.new && up.job?.state !== "running") {
+      items.push({
+        id: "upgrade",
+        group: "更新",
+        icon: "⬆️",
+        label: up.behind > 0 ? `有 ${up.behind} 个新提交，去升级` : "源码已更新，去重新部署",
+        sub: `当前 ${up.version}${up.tag ? ` · 最新标签 ${up.tag}` : ""}`,
+        run: showUpgrade,
+      });
+    }
     const sessions = [...st.sessions].sort((a, b) => urgent(a) - urgent(b) || rec(a.name) - rec(b.name) || Number(!a.claude) - Number(!b.claude) || b.created - a.created);
     for (const s of sessions) {
       const k = keyOf.get(s.name);
@@ -399,6 +438,7 @@ export default function App() {
     );
     if (wide) items.push({ id: "dock", group: "设置", icon: "▥", label: dock ? "玩的时候不显示右侧终端" : "玩的时候在右侧显示终端", run: () => setDock((d) => !d) });
     items.push({ id: "reload", group: "设置", icon: "↻", label: "重新加载页面", run: () => location.reload() });
+    if (up && !up.new) items.push({ id: "version", group: "设置", icon: "⬆️", label: "版本与检查更新", sub: `当前 ${up.version}`, run: showUpgrade });
     return items;
   }, [st, pal, recent, theme, sideHidden, wide, dock]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -481,6 +521,22 @@ export default function App() {
             <button onClick={() => retryEvents.current()}>立即重连</button>
           </div>
         )}
+        {stale ? (
+          <div className="upgrade-bar ok">
+            <span>✅ 服务器已升级到 {stale}，这个页面还是旧的</span>
+            <button onClick={() => location.reload()}>刷新页面</button>
+          </div>
+        ) : st.upgrade?.job?.state === "running" ? (
+          <div className="upgrade-bar">
+            <span>⏳ 正在升级 hub：页面会断开一会儿再自动连回，会话照常运行</span>
+            {tab !== "usage" && <button onClick={showUpgrade}>查看</button>}
+          </div>
+        ) : st.upgrade?.job && !st.upgrade.job.seen ? (
+          <div className={`upgrade-bar ${st.upgrade.job.state === "ok" ? "ok" : "failed"}`}>
+            <span>{st.upgrade.job.state === "ok" ? `✅ ${st.upgrade.job.message}` : "❌ 升级失败"}</span>
+            {tab !== "usage" && <button onClick={showUpgrade}>查看</button>}
+          </div>
+        ) : null}
         <nav className="tabs">
           {sideHidden && (
             <button className="side-show desktop-only" title={`显示会话列表（${isMac ? "⌘B" : "Ctrl+Shift+B"}）`} onClick={() => setSideHidden(false)}>
@@ -520,6 +576,7 @@ export default function App() {
           <button className={tab === "usage" ? "on" : ""} onClick={() => setTab("usage")}>
             <i>📊</i>
             <span className="tl">用量</span>
+            {(st.upgrade?.new || (st.upgrade?.job && !st.upgrade.job.seen)) && <span className="up-dot" title="有新版本或升级结果" />}
           </button>
           <span className="spacer" />
           {five && (
@@ -584,7 +641,7 @@ export default function App() {
                 onToast={toast}
               />
             )}
-            {tab === "usage" && <Usage onToast={toast} limits={st.limits} hooks={st.hooks} onOpen={open} />}
+            {tab === "usage" && <Usage onToast={toast} limits={st.limits} hooks={st.hooks} onOpen={open} upgrade={st.upgrade} />}
             {tab === "poker" && <Poker v={st.poker} onToast={toast} />}
             {tab === "mahjong" && <Mahjong v={st.mahjong} onToast={toast} />}
           </Suspense>

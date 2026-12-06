@@ -63,9 +63,44 @@ const env = {
   CLAUDE_HUB_BIN: bin,
 };
 delete env.TMUX;
+
+// 一键升级 must never act on this checkout: every server the e2e starts gets
+// -upgrade-repo pointing at a throwaway clone (its path has a space and a
+// quote), whose deploy/install.sh only leaves a marker, and the test runner.
+const upRoot = join(data, "up");
+const upGitEnv = { ...env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "e2e", GIT_AUTHOR_EMAIL: "e2e@example.com", GIT_COMMITTER_NAME: "e2e", GIT_COMMITTER_EMAIL: "e2e@example.com" };
+const ugit = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", env: upGitEnv }).trim();
+const upOrigin = join(upRoot, "origin.git");
+const upSeed = join(upRoot, "seed");
+const upClone = join(upRoot, "hub clone's");
+const upMarker = join(upRoot, "upgrade-marker");
+const upGo = join(upRoot, "upgrade-go");
+mkdirSync(join(upSeed, "deploy"), { recursive: true });
+ugit(upRoot, "init", "-q", "--bare", "-b", "main", upOrigin);
+ugit(upSeed, "init", "-q", "-b", "main");
+// runs in the clone: marks that it ran, then waits (up to a minute) for the
+// e2e to restart the hub as the "new build" before it ends
+writeFileSync(
+  join(upSeed, "deploy", "install.sh"),
+  `#!/bin/sh
+echo "fake install.sh: building in $(pwd)"
+echo done > ../upgrade-marker
+i=0
+while [ ! -e ../upgrade-go ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done
+echo "fake install.sh: done"
+`,
+  { mode: 0o755 },
+);
+ugit(upSeed, "add", ".");
+ugit(upSeed, "commit", "-qm", "first");
+ugit(upSeed, "push", "-q", upOrigin, "main");
+ugit(upRoot, "clone", "-q", upOrigin, upClone);
+let upCommit = ugit(upClone, "rev-parse", "HEAD"); // the "running build" the server pretends to be
+
 let serverLog = "";
 const startServer = () => {
-  const p = spawn(bin, ["-addr", `127.0.0.1:${port}`, "-data", data, "-tmux-socket", socket, "-cmd", fake, "-mahjong-bot-ms", "40", "-task-git-ms", "700", "-usage-rescan-ms", "300"], {
+  const upArgs = ["-upgrade-repo", upClone, "-upgrade-runner", "direct", "-upgrade-commit", upCommit];
+  const p = spawn(bin, ["-addr", `127.0.0.1:${port}`, "-data", data, "-tmux-socket", socket, "-cmd", fake, "-mahjong-bot-ms", "40", "-task-git-ms", "700", "-usage-rescan-ms", "300", ...upArgs], {
     stdio: ["ignore", "pipe", "pipe"],
     env,
   });
@@ -1554,6 +1589,94 @@ try {
   assert(hooksCli("uninstall").includes("已移除 /dispatch") && !existsSync(cmdFile), "uninstall removes it");
   tmux("kill-session", "-t", `=${lead}`);
 
+  log("upgrade: 用量 shows the running version and 已是最新 (a throwaway clone; this checkout is never touched)");
+  const realGit = (...a) => execFileSync("git", ["-C", root, ...a], { encoding: "utf8", env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } });
+  const realBefore = [realGit("rev-parse", "HEAD"), realGit("status", "--porcelain")];
+  const hubVersion = (await (await fetch(`${base}/api/version`)).json()).version;
+  await page.click('nav.tabs button:has-text("用量")');
+  const upBlock = page.locator("section.upgrade");
+  await upBlock.locator('.up-latest:has-text("已是最新")').waitFor({ timeout: 20000 });
+  assert((await upBlock.locator(".up-ver code").innerText()) === hubVersion, "running version shown");
+  assert(!(await page.locator('nav.tabs button:has-text("用量") .up-dot').count()), "no mark while up to date");
+
+  log("upgrade: a commit lands upstream; 检查更新 shows it with its subject, the tab gets a mark");
+  writeFileSync(join(upSeed, "NEWS"), "new\n");
+  ugit(upSeed, "add", ".");
+  ugit(upSeed, "commit", "-qm", "feat: 升级测试的新提交");
+  ugit(upSeed, "tag", "v9.9.9");
+  ugit(upSeed, "push", "-q", "--tags", upOrigin, "main");
+  const upTarget = ugit(upSeed, "rev-parse", "HEAD");
+  await upBlock.locator('button:has-text("检查更新")').click();
+  await upBlock.locator('.up-commits li:has-text("feat: 升级测试的新提交")').waitFor({ timeout: 20000 });
+  assert((await upBlock.locator(".up-new").first().innerText()).includes("1 个新提交"), "count of new commits");
+  await upBlock.locator('.up-new code:has-text("v9.9.9")').waitFor();
+  await page.locator('nav.tabs button:has-text("用量") .up-dot').waitFor();
+  await upBlock.scrollIntoViewIfNeeded();
+  await upBlock.screenshot({ path: join(out, "12-upgrade-new.png") });
+  {
+    const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+    await phone.addCookies([{ name: "claudehub", value: token, url: base }]);
+    const m = await phone.newPage();
+    m.on("pageerror", (e) => pageErrors.push("phone: " + String(e)));
+    await m.goto(base);
+    await m.tap('nav.tabs button:has-text("用量")');
+    const pb = m.locator("section.upgrade");
+    await pb.locator(".up-commits li").first().waitFor({ timeout: 20000 });
+    await pb.locator('button:has-text("升级")').tap();
+    await pb.locator('button:has-text("确认升级")').waitFor();
+    await pb.scrollIntoViewIfNeeded();
+    const w = await m.evaluate(() => [document.documentElement.scrollWidth, innerWidth]);
+    assert(w[0] <= w[1], `upgrade block fits the phone (${w})`);
+    await m.screenshot({ path: join(out, "12-phone-upgrade.png") });
+    await phone.close(); // the armed button there is never confirmed
+  }
+  assert(!existsSync(upMarker), "nothing ran yet");
+
+  log("upgrade: 升级 asks for a second tap, then the job fast-forwards the clone and runs its install.sh");
+  await upBlock.locator('.up-act button:has-text("升级")').click();
+  await upBlock.locator('.up-act:has-text("页面会断开一会儿再自动连回")').waitFor();
+  assert(!existsSync(upMarker), "the first tap only arms it");
+  await upBlock.locator('button:has-text("确认升级")').click();
+  await until(() => existsSync(upMarker), "the clone's install.sh ran");
+  assert(ugit(upClone, "rev-parse", "HEAD") === upTarget, "the clone is fast-forwarded to the new commit");
+  await upBlock.locator('.up-job.running .up-log:has-text("fake install.sh: building")').waitFor({ timeout: 10000 });
+  await page.locator('.upgrade-bar:has-text("正在升级")').waitFor();
+  await upBlock.screenshot({ path: join(out, "12-upgrade-running.png") });
+
+  log("upgrade: the hub comes back as the new build: the outcome is reported, and the stale page offers a reload");
+  server.kill();
+  await until(() => server.exitCode !== null || server.signalCode !== null, "server stopped");
+  upCommit = upTarget; // the "new build"
+  server = startServer();
+  writeFileSync(upGo, ""); // install.sh ends after the restart, as the real one does
+  await until(async () => (await fetch(`${base}/api/version`)).ok, "server back");
+  await page.locator('.upgrade-bar.ok:has-text("这个页面还是旧的")').waitFor({ timeout: 30000 });
+  await upBlock.locator('.up-job.ok:has-text("已升级到")').waitFor({ timeout: 20000 });
+  await page.screenshot({ path: join(out, "12-upgrade-done.png") });
+  await page.click('.upgrade-bar button:has-text("刷新页面")');
+  await page.locator('section.upgrade .up-job.ok').waitFor({ timeout: 20000 });
+  assert(!(await page.locator('.upgrade-bar:has-text("这个页面还是旧的")').count()), "a fresh page isn't stale");
+  await page.locator('section.upgrade .up-job.ok button:has-text("知道了")').click();
+  await page.locator("section.upgrade .up-job").waitFor({ state: "detached" });
+  await upBlock.locator('.up-latest:has-text("已是最新")').waitFor();
+
+  log("upgrade: a clone with uncommitted changes is refused, with the reason where the button was");
+  rmSync(upMarker);
+  writeFileSync(join(upSeed, "NEWS"), "newer\n");
+  ugit(upSeed, "commit", "-qam", "fix: 又一个提交");
+  ugit(upSeed, "push", "-q", upOrigin, "main");
+  appendFileSync(join(upClone, "deploy", "install.sh"), "# a local edit\n");
+  await upBlock.locator('button:has-text("检查更新")').click();
+  await upBlock.locator('.up-refusal:has-text("没提交的改动")').waitFor({ timeout: 20000 });
+  assert(!(await upBlock.locator(".up-act button").count()), "no 升级 button when refused");
+  const upRefused = await api("/api/upgrade", { repo: "/", cmd: "touch pwned" });
+  assert(String(upRefused.error).includes("没提交的改动"), `the API refuses too: ${JSON.stringify(upRefused)}`);
+  await page.waitForTimeout(500);
+  assert(!existsSync(upMarker), "nothing ran for a dirty clone");
+  await upBlock.screenshot({ path: join(out, "12-upgrade-refused.png") });
+  const realAfter = [realGit("rev-parse", "HEAD"), realGit("status", "--porcelain")];
+  assert(realAfter[0] === realBefore[0] && realAfter[1] === realBefore[1], "the real checkout's HEAD and status are unchanged by the upgrade steps");
+
   log("总览 with no Claude session: a line and a 新对话 button");
   await page.click('nav.tabs button:has-text("总览")');
   await page.waitForSelector('.board-empty button:has-text("新对话")', { timeout: 10000 });
@@ -1573,6 +1696,11 @@ try {
 } finally {
   await browser?.close();
   server.kill();
+  try {
+    writeFileSync(upGo, ""); // a fake install.sh still waiting ends now
+  } catch {
+    /* gone with the data dir */
+  }
   try {
     tmux("kill-server");
   } catch {

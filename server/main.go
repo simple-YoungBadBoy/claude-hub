@@ -43,6 +43,7 @@ import (
 	"claudehub/internal/taskcli"
 	"claudehub/internal/term"
 	"claudehub/internal/tmux"
+	"claudehub/internal/upgrade"
 	"claudehub/internal/usage"
 	"claudehub/internal/webpush"
 	"claudehub/internal/workspace"
@@ -58,6 +59,9 @@ const cookieName = "claudehub"
 // Version is set at build time: -ldflags "-X main.Version=v0.2.0".
 var Version = "dev"
 
+// Commit is the commit the binary was built from (build.sh sets it).
+var Commit = ""
+
 type server struct {
 	dataDir  string
 	token    string
@@ -72,6 +76,7 @@ type server struct {
 	limits   *limits.Tracker
 	tasks    *task.Manager
 	previews *preview.Manager
+	upgrade  *upgrade.Manager
 	push     *webpush.Pusher // nil if the VAPID key couldn't be set up
 	looked   atomic.Int64    // unix ms when an open page last said someone is looking
 	pushQ    chan func()     // push sends, one at a time so notifications arrive in order
@@ -103,6 +108,9 @@ func main() {
 	mjBotMs := flag.Int("mahjong-bot-ms", -1, "fixed thinking time of the mahjong bots in ms; for tests")
 	taskGitMs := flag.Int("task-git-ms", 10000, "how often to re-read the git state of tasks' worktrees, in ms")
 	usageMs := flag.Int("usage-rescan-ms", 15000, "the usage page reuses a scan of the transcripts younger than this, in ms")
+	upRepo := flag.String("upgrade-repo", "", `the git checkout 升级 fast-forwards and deploys (default: the one this binary was built in, <repo>/bin/claude-hub; "none": off). Tests must point it at a throwaway clone`)
+	upRunner := flag.String("upgrade-runner", "systemd", "how the upgrade job runs: systemd (systemd-run --user, outlives the hub's restart) or direct (a detached child, no memory check; for tests only)")
+	upCommit := flag.String("upgrade-commit", "", "pretend the running binary was built from this commit; for tests")
 	version := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 	if *version {
@@ -186,6 +194,12 @@ func main() {
 	s.tasks.Sessions = s.mon.Sessions
 	s.tasks.PaneSession = tmux.PaneSession
 	go s.tasks.Run(time.Duration(max(*taskGitMs, 500))*time.Millisecond, nil)
+
+	s.upgrade = newUpgrade(s, *upRepo, *upRunner, *upCommit)
+	go func() {
+		s.upgrade.Init()
+		s.upgrade.Run()
+	}()
 
 	list := listenAddrs(*addrs)
 	s.previews = newPreviews(list)
@@ -327,6 +341,52 @@ func newPreviews(addrs []string) *preview.Manager {
 	host := previewHost(addrs)
 	log.Printf("previews listen on %s", host)
 	return preview.New(host, cookieName, func(p int) bool { return own[p] })
+}
+
+// newUpgrade sets up 一键升级 (see internal/upgrade).
+func newUpgrade(s *server, repoFlag, runner, commit string) *upgrade.Manager {
+	cfg := upgrade.Config{DataDir: s.dataDir, Version: Version, Commit: Commit, Redact: s.token,
+		OnChange: func(st upgrade.Status) { s.hub.Publish("upgrade", st) }}
+	if commit != "" {
+		cfg.Commit = commit
+	}
+	exe, _ := os.Executable()
+	own, _ := upgrade.FindRepo(exe)
+	switch repoFlag {
+	case "":
+		cfg.Repo, cfg.Reason = upgrade.FindRepo(exe)
+	case "none":
+		cfg.Reason = "一键升级已关闭（-upgrade-repo none）"
+	default:
+		cfg.Repo, cfg.Reason = upgrade.CheckRepo(repoFlag)
+	}
+	switch runner {
+	case "systemd":
+		// the PATH the last build found node and go on, then the hub's own
+		cfg.Runner = upgrade.Systemd{Env: []string{"PATH=" + upgrade.JobPath(cfg.Repo, os.Getenv("PATH")), "LANG=C.UTF-8"}}
+		cfg.Mem = sysinfo.Memory
+	case "direct":
+		// a test runner never acts on the checkout this binary was built in
+		if cfg.Repo == "" || (own != "" && samePath(cfg.Repo, own)) {
+			log.Fatal("-upgrade-runner direct needs -upgrade-repo pointing at a throwaway clone")
+		}
+		cfg.Runner = upgrade.Direct{}
+	default:
+		log.Fatalf("-upgrade-runner: %q is neither systemd nor direct", runner)
+	}
+	if cfg.Repo != "" {
+		log.Printf("upgrade: checkout %s", cfg.Repo)
+	}
+	return upgrade.New(cfg)
+}
+
+func samePath(a, b string) bool {
+	ra, err1 := filepath.EvalSymlinks(a)
+	rb, err2 := filepath.EvalSymlinks(b)
+	if err1 != nil || err2 != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	return ra == rb
 }
 
 // hubHeaders marks every hub response as for the hub's own pages only. A
@@ -874,6 +934,31 @@ func (s *server) routes(mux *http.ServeMux) {
 	}))
 	mux.HandleFunc("POST /api/statusline", s.api(s.statusLine))
 
+	// 一键升级: fixed actions, so the handlers never look at the request
+	// (no body, query or path value reaches git or a command line)
+	mux.HandleFunc("POST /api/upgrade/check", s.api(func(*http.Request) (any, error) {
+		if s.upgrade == nil {
+			return nil, errors.New("一键升级不可用")
+		}
+		st, fetched, err := s.upgrade.Check()
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"status": st, "fetched": fetched}, nil
+	}))
+	mux.HandleFunc("POST /api/upgrade", s.api(func(*http.Request) (any, error) {
+		if s.upgrade == nil {
+			return nil, errors.New("一键升级不可用")
+		}
+		return s.upgrade.Upgrade()
+	}))
+	mux.HandleFunc("POST /api/upgrade/dismiss", s.api(func(*http.Request) (any, error) {
+		if s.upgrade == nil {
+			return nil, errors.New("一键升级不可用")
+		}
+		return s.upgrade.Dismiss(), nil
+	}))
+
 	// poker
 	mux.HandleFunc("POST /api/poker/start", s.api(func(r *http.Request) (any, error) { return nil, s.table.StartHand() }))
 	mux.HandleFunc("POST /api/poker/relief", s.api(func(r *http.Request) (any, error) { return nil, s.table.Relief() }))
@@ -957,7 +1042,15 @@ func (s *server) state() map[string]any {
 		"hooks":    s.hooksInfo(),
 		"limits":   s.limits.Get(),
 		"previews": s.previews.List(),
+		"upgrade":  s.upgradeStatus(),
 	}
+}
+
+func (s *server) upgradeStatus() any {
+	if s.upgrade == nil {
+		return nil
+	}
+	return s.upgrade.Status()
 }
 
 // localOnly admits only clients on this machine: the `claude-hub hook` and

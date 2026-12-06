@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"claudehub/internal/limits"
 	"claudehub/internal/task"
 	"claudehub/internal/tmux"
+	"claudehub/internal/upgrade"
 	"claudehub/internal/workspace"
 )
 
@@ -359,5 +361,91 @@ func TestPreviewHost(t *testing.T) {
 	m := newPreviews([]string{"100.82.0.1:7788", "127.0.0.1:7799"})
 	if !m.Reserved(7788) || !m.Reserved(7799) || m.Reserved(5173) {
 		t.Error("the hub's own ports are reserved")
+	}
+}
+
+type recordRunner struct{ jobs [][]string }
+
+func (r *recordRunner) Usable() error            { return nil }
+func (r *recordRunner) Start(job []string) error { r.jobs = append(r.jobs, job); return nil }
+
+// The upgrade routes do one fixed thing: whatever a request carries (query,
+// body, headers) never changes the job that runs.
+func TestUpgradeRouteIgnoresRequest(t *testing.T) {
+	for k, v := range map[string]string{
+		"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+		"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+		"GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+	} {
+		t.Setenv(k, v)
+	}
+	root := t.TempDir()
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	origin, seed, clone := filepath.Join(root, "origin.git"), filepath.Join(root, "seed"), filepath.Join(root, "a clone's dir")
+	git(root, "init", "-q", "--bare", "-b", "main", origin)
+	git(root, "init", "-q", "-b", "main", seed)
+	os.MkdirAll(filepath.Join(seed, "deploy"), 0o755)
+	os.WriteFile(filepath.Join(seed, "deploy", "install.sh"), []byte("#!/bin/sh\n"), 0o755)
+	git(seed, "add", ".")
+	git(seed, "commit", "-qm", "one")
+	git(seed, "push", "-q", origin, "main")
+	git(root, "clone", "-q", origin, clone)
+	old := git(clone, "rev-parse", "HEAD")
+	git(seed, "commit", "-q", "--allow-empty", "-m", "two")
+	git(seed, "push", "-q", origin, "main")
+	git(clone, "fetch", "-q")
+	target := git(clone, "rev-parse", "origin/main")
+
+	data := t.TempDir()
+	rr := &recordRunner{}
+	s := &server{token: "secret-token", hub: hub.New(), mon: tmux.NewMonitor()}
+	s.upgrade = upgrade.New(upgrade.Config{Repo: clone, DataDir: data, Version: "v", Commit: old, Runner: rr, WatchEvery: -1})
+	s.upgrade.Init()
+	mux := http.NewServeMux()
+	s.routes(mux)
+	call := func(method, target string, body string, hdr map[string]string) int {
+		r := httptest.NewRequest(method, target, strings.NewReader(body))
+		for k, v := range hdr {
+			r.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		return w.Code
+	}
+	auth := map[string]string{"Authorization": "Bearer secret-token", "X-Hub": "1", "Content-Type": "application/json"}
+	hostile := `{"repo":"/etc","branch":"evil","ref":"HEAD~1","url":"https://evil.example/x.git","cmd":"touch /tmp/pwned","target":"` + old + `"}`
+	q := "?repo=%2Fetc&branch=evil&ref=HEAD~1&cmd=id&url=https://evil.example"
+
+	if c := call("POST", "/api/upgrade"+q, hostile, map[string]string{"Authorization": "Bearer secret-token"}); c != http.StatusForbidden {
+		t.Fatalf("without X-Hub: %d", c)
+	}
+	if c := call("POST", "/api/upgrade", "{}", map[string]string{"X-Hub": "1"}); c != http.StatusUnauthorized {
+		t.Fatalf("without token: %d", c)
+	}
+	if c := call("POST", "/api/upgrade/check"+q, hostile, auth); c != http.StatusOK {
+		t.Fatalf("check: %d", c)
+	}
+	if len(rr.jobs) != 0 {
+		t.Fatal("a refused request started the job")
+	}
+	if c := call("POST", "/api/upgrade"+q, hostile, auth); c != http.StatusOK {
+		t.Fatalf("upgrade: %d", c)
+	}
+	want := upgrade.JobArgv(clone, target, filepath.Join(data, "upgrade.log"), filepath.Join(data, "upgrade.exit"))
+	if len(rr.jobs) != 1 || strings.Join(rr.jobs[0], "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("job:\n%q\nwant\n%q", rr.jobs, want)
+	}
+	// a second one while it runs is refused
+	if c := call("POST", "/api/upgrade", "", auth); c != http.StatusBadRequest || len(rr.jobs) != 1 {
+		t.Fatalf("second upgrade: %d, %d jobs", c, len(rr.jobs))
 	}
 }

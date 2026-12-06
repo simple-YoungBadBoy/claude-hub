@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import ServerLoad from "./ServerLoad";
+import Upgrade from "./Upgrade";
 import { api } from "../api";
-import type { HubState, LimitState, LimitWindow, UsageConv, UsageCounts, UsageReport } from "../types";
+import type { HubState, LimitState, UpgradeStatus, LimitWindow, UsageConv, UsageCounts, UsageReport } from "../types";
 import { agoText, hasLimits, LIMIT_WARN, live, pctText, resetText } from "../limits";
 
 export function fmtTokens(n: number) {
@@ -161,9 +162,10 @@ type Props = {
   limits?: LimitState;
   hooks: HubState["hooks"];
   onOpen: (name: string) => void;
+  upgrade?: UpgradeStatus | null;
 };
 
-export default function Usage({ onToast, limits, hooks, onOpen }: Props) {
+export default function Usage({ onToast, limits, hooks, onOpen, upgrade }: Props) {
   const [r, setR] = useState<UsageReport | null>(null);
   const [busy, setBusy] = useState(false);
   const [metric, setMetric] = useState<"total" | "output">("total");
@@ -190,7 +192,13 @@ export default function Usage({ onToast, limits, hooks, onOpen }: Props) {
     return () => clearInterval(t);
   }, [load]);
 
-  if (!r) return <div className="usage-page placeholder">{busy ? "正在统计（第一次要读一会儿）…" : "没有数据"}</div>;
+  if (!r)
+    return (
+      <div className="usage-page">
+        <div className="placeholder usage-wait">{busy ? "正在统计（第一次要读一会儿）…" : "没有数据"}</div>
+        <Upgrade up={upgrade} onToast={onToast} />
+      </div>
+    );
 
   const t = r.today;
   const value = (c: UsageCounts) => (metric === "total" ? total(c) : c.output);
@@ -275,6 +283,8 @@ export default function Usage({ onToast, limits, hooks, onOpen }: Props) {
         <Breakdown title="按项目" rows={r.projects} path />
       </div>
       <p className="muted small">只统计 token；「最费的对话」按公开价格的比例估算，不是账单。数据来自服务器上的 ~/.claude/projects。</p>
+
+      <Upgrade up={upgrade} onToast={onToast} />
     </div>
   );
 }
