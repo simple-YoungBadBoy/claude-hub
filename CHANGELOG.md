@@ -3,6 +3,7 @@
 ## Unreleased
 
 - New 🗂️ 总览 page: every Claude session as a card with its status, title, last words and context. Answer a permission prompt or a question right on the card, or send a line, without opening the terminal (what you type there is the same draft as the terminal's input bar). A session that finished while you weren't looking is marked 未读 on its card, in the session list, in ⌘K and in the window title, on every device; opening it or 标为已读 clears it.
+- Fix: sessions in the same project folder showed the same title, last words and conversation (the newest one's), most of all right after the hub restarted. Each session now reads its own conversation, and shows none rather than a wrong one when it can't tell which is its own. Sessions without hooks get their context bar too.
 
 ## v0.1.0 — 2026-12-05
 

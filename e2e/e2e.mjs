@@ -565,6 +565,23 @@ try {
   await page.click('.hist.quick button.armed');
   await until(() => screen("renamed").includes("got: /clear"), "/clear sent after confirming");
 
+  log("two sessions in one directory each show their own conversation (Claude Code's per-process records)");
+  const twinDir = join(data, "twins");
+  mkdirSync(twinDir, { recursive: true });
+  const twins = [];
+  for (const t of ["甲的任务", "乙的任务"]) {
+    const { name: n } = await api("/api/sessions", { name: "twin", dir: twinDir });
+    await until(() => screen(n).includes("fake claude ready"), `${n} started`);
+    await api(`/api/sessions/${encodeURIComponent(n)}/send`, { text: `rec ${t}` });
+    await until(() => screen(n).includes("recorded"), `${n} recorded its conversation`);
+    twins.push([n, t]);
+  }
+  await until(async () => {
+    const st = (await api("/api/state")).sessions;
+    return twins.every(([n, t]) => st.find((x) => x.name === n)?.summary?.title === t);
+  }, "each twin shows its own title");
+  for (const [n] of twins) tmux("kill-session", "-t", `=${n}`);
+
   log("new session can continue the directory's last conversation");
   const cont = await api("/api/sessions", { name: "cont", dir: data, continue: true });
   await until(() => tmux("list-panes", "-t", `=${cont.name}:`, "-F", "#{pane_start_command}").includes("--continue"), "started with --continue");

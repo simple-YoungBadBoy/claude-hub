@@ -14,13 +14,14 @@ type Monitor struct {
 	sessions []Session
 
 	// pollMu serializes polls (a poll that listed tmux earlier can't
-	// overwrite a newer one) and guards status, grace and guess.
+	// overwrite a newer one) and guards status, grace, reads and procs.
 	pollMu sync.Mutex
 	kick   chan struct{}
 	status map[string]string
 	grace  map[string]int // consecutive non-working polls while still reported as working
-	guess  map[string]*guessed
+	reads  map[string]*reading
 	turns  map[string]*turn // per session name, in memory only
+	procs  *procRecords
 
 	// Hooks, when set, refines status with Claude Code hook events.
 	Hooks *HookTracker
@@ -41,42 +42,114 @@ type turn struct {
 	unread         bool
 }
 
-// guessed is the summary of a session without hooks, from the newest
-// transcript in its project directory (looked up every ~10s).
-type guessed struct {
-	path, key string
-	looked    time.Time
-	sum       *Summary
+// reading is the transcript a session's summary is read from, re-read only
+// when it changes, plus the newest transcript of its directory (the guess,
+// looked up every ~10s).
+type reading struct {
+	newest string
+	looked time.Time
+	path   string
+	key    string // size+mtime the summary was read at
+	sum    *Summary
+	ctx    *Context
 }
 
 func NewMonitor() *Monitor {
-	return &Monitor{kick: make(chan struct{}, 1), status: map[string]string{}, grace: map[string]int{}, guess: map[string]*guessed{}, turns: map[string]*turn{}}
+	return &Monitor{kick: make(chan struct{}, 1), status: map[string]string{}, grace: map[string]int{}, reads: map[string]*reading{}, turns: map[string]*turn{}, procs: newProcRecords()}
 }
 
-// guessSummary is called with m.pollMu held.
-func (m *Monitor) guessSummary(s *Session) *Summary {
-	g := m.guess[s.Name]
-	if g == nil {
-		g = &guessed{}
-		m.guess[s.Name] = g
-	}
-	if time.Since(g.looked) > 10*time.Second {
-		g.looked = time.Now()
-		if p := LatestTranscript(ProjectsDir(), s.Path); p != g.path {
-			g.path, g.key, g.sum = p, "", nil
+// summarize finds each claude session's own transcript and reads its
+// summary. Most trusted first: the transcript hooks reported for the pane,
+// then the record Claude Code keeps per process, then the newest transcript
+// of the directory, but only if that guess can't be someone else's: one
+// session without better information in that directory, and the transcript
+// not known to belong to another process. Otherwise no summary: a wrong one
+// is worse. Called with m.pollMu held.
+func (m *Monitor) summarize(list []Session, now time.Time) {
+	m.procs.refresh(now)
+	known := map[string]bool{}
+	m.procs.known(known)
+	open := map[string][]*Session{} // directory → sessions left to guess
+	for i := range list {
+		s := &list[i]
+		if !s.Claude {
+			continue
 		}
-	}
-	if g.path == "" {
-		return nil
-	}
-	if fi, err := os.Stat(g.path); err == nil {
-		if key := fi.ModTime().String() + "/" + itoa(fi.Size()); key != g.key {
-			g.key = key
-			_, sum := ReadTranscript(g.path)
-			g.sum = keepTitle(sum, g.sum)
+		s.Summary, s.Transcript, s.Exact = nil, "", false
+		if m.Hooks != nil && s.Hooked {
+			if t := m.Hooks.transcript(s.PaneID); t != "" {
+				s.Summary, s.Transcript, s.Exact = m.Hooks.summary(s.PaneID), t, true
+				known[t] = true
+				continue
+			}
 		}
+		if t, ok := m.procs.transcript(s.PanePID, s.Path); ok {
+			s.Transcript, s.Exact = t, true
+			known[t] = true
+			sum, ctx := m.read(s.Name, t)
+			s.Summary = sum
+			if s.Context == nil {
+				s.Context = ctx
+			}
+			continue
+		}
+		open[s.Path] = append(open[s.Path], s)
 	}
-	return g.sum
+	for dir, ss := range open {
+		s := ss[0]
+		if len(ss) > 1 || dir == "" {
+			for _, s := range ss {
+				m.forget(s.Name)
+			}
+			continue
+		}
+		r := m.reading(s.Name)
+		if now.Sub(r.looked) > 10*time.Second {
+			r.looked = now
+			r.newest = LatestTranscript(ProjectsDir(), dir)
+		}
+		if r.newest == "" || known[r.newest] {
+			m.forget(s.Name)
+			continue
+		}
+		s.Transcript = r.newest
+		s.Summary, _ = m.read(s.Name, r.newest)
+	}
+}
+
+func (m *Monitor) reading(name string) *reading {
+	r := m.reads[name]
+	if r == nil {
+		r = &reading{}
+		m.reads[name] = r
+	}
+	return r
+}
+
+// forget drops what was read for a session, keeping when to guess next.
+func (m *Monitor) forget(name string) {
+	if r := m.reads[name]; r != nil {
+		r.path, r.key, r.sum, r.ctx = "", "", nil, nil
+	}
+}
+
+// read returns the summary and context of a session's transcript, parsing
+// it again only when its size or mtime changed.
+func (m *Monitor) read(name, path string) (*Summary, *Context) {
+	r := m.reading(name)
+	if path != r.path {
+		r.path, r.key, r.sum, r.ctx = path, "", nil, nil
+	}
+	if fi, err := os.Stat(path); err == nil {
+		if key := fi.ModTime().String() + "/" + itoa(fi.Size()); key != r.key {
+			r.key = key
+			ctx, sum := ReadTranscript(path)
+			r.sum, r.ctx = keepTitle(sum, r.sum), ctx
+		}
+	} else {
+		r.key, r.sum, r.ctx = "", nil, nil
+	}
+	return r.sum, r.ctx
 }
 
 // Sessions returns the latest snapshot.
@@ -157,11 +230,6 @@ func (m *Monitor) poll() {
 				s.Status, s.Activity, s.Context, s.Hooked = st, act, ctx, true
 			}
 		}
-		if s.Hooked {
-			s.Summary = m.Hooks.summary(s.PaneID)
-		} else {
-			s.Summary = m.guessSummary(s)
-		}
 		// The spinner can vanish for a moment between tool calls; only leave
 		// "working" after it has been gone for two polls in a row.
 		if !s.Hooked && ok && prev == "working" && s.Status == "idle" && m.grace[s.Name] < 1 {
@@ -187,11 +255,12 @@ func (m *Monitor) poll() {
 		}
 		m.status[s.Name] = s.Status
 	}
+	m.summarize(list, time.Now())
 	for n := range m.status {
 		if !seen[n] {
 			delete(m.status, n)
 			delete(m.grace, n)
-			delete(m.guess, n)
+			delete(m.reads, n)
 			delete(m.turns, n)
 		}
 	}
@@ -298,8 +367,9 @@ func (m *Monitor) Prompt(name string) *Prompt {
 	return nil
 }
 
-// Locate returns a session's working directory and transcript path (from
-// hooks when they report one, else the newest transcript of that directory).
+// Locate returns a session's working directory and transcript path: the
+// one hooks report, else the one the last poll found (see summarize; "" if
+// it isn't known which conversation the session is in).
 func (m *Monitor) Locate(name string) (cwd, transcript string, ok bool) {
 	m.mu.Lock()
 	var s *Session
@@ -312,13 +382,12 @@ func (m *Monitor) Locate(name string) (cwd, transcript string, ok bool) {
 		m.mu.Unlock()
 		return "", "", false
 	}
-	cwd, pane := s.Path, s.PaneID
+	cwd, pane, transcript := s.Path, s.PaneID, s.Transcript
 	m.mu.Unlock()
 	if m.Hooks != nil {
-		transcript = m.Hooks.transcript(pane)
-	}
-	if transcript == "" {
-		transcript = LatestTranscript(ProjectsDir(), cwd)
+		if t := m.Hooks.transcript(pane); t != "" {
+			transcript = t
+		}
 	}
 	return cwd, transcript, true
 }

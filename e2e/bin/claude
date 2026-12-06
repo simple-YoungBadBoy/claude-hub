@@ -42,6 +42,16 @@ while IFS= read -r line; do
     hook Stop
     clear
     echo "answered: $answer"
+  elif [[ $line == rec\ * ]]; then     # a conversation of its own, named the way
+    # Claude Code names it: in a record per process, <config>/sessions/<pid>.json
+    id=$(printf '%08x-0000-4000-8000-%012d' $$ $RANDOM)
+    cwd=$(pwd -P)
+    proj="$CLAUDE_CONFIG_DIR/projects/${cwd//[^A-Za-z0-9-]/-}"
+    mkdir -p "$proj" "$CLAUDE_CONFIG_DIR/sessions"
+    printf '{"type":"ai-title","aiTitle":"%s"}\n' "${line#rec }" > "$proj/$id.jsonl"
+    start=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
+    printf '{"pid":%d,"sessionId":"%s","cwd":"%s","procStart":"%s"}' $$ "$id" "$cwd" "$start" > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+    echo "recorded $id"
   elif [[ $line == work* ]]; then       # screen only, no hooks
     echo "✻ Working… (esc to interrupt)"
     sleep 6

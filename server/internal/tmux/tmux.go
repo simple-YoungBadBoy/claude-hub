@@ -36,6 +36,10 @@ type Session struct {
 	BusyAt   int64    `json:"busyAt,omitempty"`  // unix seconds the current turn started (0 if unknown)
 	DoneAt   int64    `json:"doneAt"`            // unix seconds of the last finished turn (0 if never)
 	Unread   bool     `json:"unread"`            // finished since the user last looked at it
+
+	PanePID    int    `json:"-"` // process of the active pane
+	Transcript string `json:"-"` // the conversation shown in Summary ("" if unknown)
+	Exact      bool   `json:"-"` // Transcript is known (hooks, process record), not guessed
 }
 
 // Socket, when set, makes every call use a private tmux server
@@ -121,7 +125,7 @@ func listAll() ([]Session, map[string]bool, error) {
 	for i := range list {
 		byName[list[i].Name] = &list[i]
 	}
-	panes, err := run("list-panes", "-a", "-F", "#{session_name}\t#{window_active}\t#{pane_active}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_id}")
+	panes, err := run("list-panes", "-a", "-F", "#{session_name}\t#{window_active}\t#{pane_active}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_id}\t#{pane_pid}")
 	if err == nil {
 		for _, line := range strings.Split(strings.TrimSpace(panes), "\n") {
 			f := strings.Split(line, "\t")
@@ -133,6 +137,9 @@ func listAll() ([]Session, map[string]bool, error) {
 			}
 			if s := byName[f[0]]; s != nil {
 				s.Command, s.Path, s.PaneID = f[3], f[4], f[5]
+				if len(f) > 6 {
+					s.PanePID, _ = strconv.Atoi(f[6])
+				}
 				// hub sessions run claude from the start; before it has
 				// exec'd the pane may still report the shell
 				s.Claude = isClaude(f[3]) || s.Hub

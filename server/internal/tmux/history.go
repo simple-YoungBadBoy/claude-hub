@@ -95,19 +95,23 @@ func HasConversation(projects, cwd, id string) bool {
 	return err == nil && fi.Mode().IsRegular()
 }
 
-// OpenTranscripts maps transcripts known from hooks to the session showing
-// them. Without hooks the transcript is only a guess, so it is left out.
+// OpenTranscripts maps the transcripts known to be open (reported by hooks
+// or named by a claude process's record) to the session showing them. A
+// guessed transcript is left out.
 func (m *Monitor) OpenTranscripts() map[string]string {
 	out := map[string]string{}
-	if m.Hooks == nil {
-		return out
-	}
 	m.mu.Lock()
 	panes := map[string]string{}
 	for _, s := range m.sessions {
 		panes[s.PaneID] = s.Name
+		if s.Exact && s.Transcript != "" {
+			out[s.Transcript] = s.Name
+		}
 	}
 	m.mu.Unlock()
+	if m.Hooks == nil {
+		return out
+	}
 	for pane, name := range panes {
 		if t := m.Hooks.transcript(pane); t != "" {
 			out[t] = name
