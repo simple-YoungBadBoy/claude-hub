@@ -411,6 +411,24 @@ try {
   assert(!(await unreadOnServer()), "marked read on the server");
   assert((await page.title()) === "Claude Hub", "title back to normal");
 
+  log("background work: a turn that stops with a subagent running stays working until the final stop, and finishes once");
+  const doneBefore = (await api("/api/state")).pet.tasksDone;
+  await api(`${sessionPath}/send`, { text: "hbg" });
+  await card.locator('.board-status:has-text("等后台任务：1 个子代理")').waitFor({ timeout: 10000 });
+  for (let i = 0; i < 4; i++) { // past the Esc correction: no flapping to idle
+    assert((await card.locator(".dot.working").count()) === 1, "working while the subagent runs");
+    assert((await card.locator(".board-unread").count()) === 0, "not unread before the final stop");
+    await page.waitForTimeout(2000);
+  }
+  await card.locator('.board-status:has-text("等后台任务")').waitFor({ timeout: 2000 });
+  await page.screenshot({ path: join(out, "8-board-background.png") });
+  await card.locator(".board-unread").waitFor({ timeout: 20000 });
+  await card.locator(".dot.idle").waitFor({ timeout: 5000 });
+  await page.waitForTimeout(2500);
+  assert((await api("/api/state")).pet.tasksDone === doneBefore + 1, "one finished task, not one per stop");
+  await card.locator(".board-read").click();
+  await card.locator(".board-unread").waitFor({ state: "detached", timeout: 5000 });
+
   log("unread: opening the session from its card reads it; the card's draft is in the input bar");
   await api(`${sessionPath}/send`, { text: "hwork" });
   await card.locator(".dot.working").waitFor({ timeout: 10000 });

@@ -7,9 +7,9 @@ if [[ -z ${FAKE_CLAUDE_INNER:-} ]]; then
 fi
 # Fire a Claude Code hook the way the real CLI does: JSON on stdin of
 # `claude-hub hook`, with TMUX_PANE in the environment (set by tmux).
-hook() { # event [tool] [ntype] [message]
-  printf '{"hook_event_name":"%s","session_id":"fake-1","transcript_path":"%s","tool_name":"%s","notification_type":"%s","message":"%s","tool_input":{"command":"secret"}}' \
-    "$1" "$TRANSCRIPT" "${2:-}" "${3:-}" "${4:-}" | "$CLAUDE_HUB_BIN" hook
+hook() { # event [tool] [ntype] [message] [more JSON fields]
+  printf '{"hook_event_name":"%s","session_id":"fake-1","transcript_path":"%s","tool_name":"%s","notification_type":"%s","message":"%s","tool_input":{"command":"secret"}%s}' \
+    "$1" "$TRANSCRIPT" "${2:-}" "${3:-}" "${4:-}" "${5:-}" | "$CLAUDE_HUB_BIN" hook
 }
 TRANSCRIPT="$CLAUDE_HUB_DATA/fake-transcript.jsonl"
 echo "fake claude ready"
@@ -29,6 +29,26 @@ while IFS= read -r line; do
     echo '{"type":"ai-title","aiTitle":"假任务标题"}' >> "$TRANSCRIPT"
     echo '{"type":"assistant","message":{"model":"claude-fake","content":[{"type":"text","text":"做完了：假回复"}],"usage":{"input_tokens":10,"cache_read_input_tokens":160000,"cache_creation_input_tokens":9990,"output_tokens":0}}}' >> "$TRANSCRIPT"
     hook Stop
+    clear
+    echo "finished"
+  elif [[ $line == hbg* ]]; then        # a turn that leaves a subagent running
+    hook UserPromptSubmit
+    echo "✻ Working… (esc to interrupt)"
+    hook PreToolUse Agent
+    hook PostToolUse Agent
+    hook Stop "" "" "" ',"background_tasks":[{"id":"fake-agent","type":"subagent","status":"running","description":"secret"}],"session_crons":[]'
+    clear
+    echo "started"
+    sleep 2
+    sub=',"agent_id":"fake-agent","agent_type":"general-purpose"'
+    hook PreToolUse Bash "" "" "$sub"   # the subagent works while the turn is over
+    sleep 9                             # longer than the Esc correction
+    hook PostToolUse Bash "" "" "$sub"
+    sleep 1
+    hook UserPromptSubmit               # Claude Code wakes the session
+    echo "✻ Working… (esc to interrupt)"
+    sleep 1
+    hook Stop "" "" "" ',"background_tasks":[],"session_crons":[]'
     clear
     echo "finished"
   elif [[ $line == hask* ]]; then       # a permission prompt

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,7 +26,21 @@ type Input struct {
 	NType      string `json:"notification_type"`
 	Message    string `json:"message"`
 	Error      string `json:"error"`
+	AgentID    string `json:"agent_id"`
+	// Only id, type and status are read; command, description and the like
+	// are left in the payload.
+	Background []struct {
+		ID     string `json:"id"`
+		Type   string `json:"type"`
+		Status string `json:"status"`
+	} `json:"background_tasks"`
 }
+
+// maxShells caps how many background shell ids are forwarded.
+const maxShells = 20
+
+// finished task statuses; anything else counts as still running.
+var finished = map[string]bool{"completed": true, "failed": true, "killed": true, "stopped": true, "cancelled": true, "canceled": true, "error": true}
 
 func clip(s string, n int) string {
 	r := []rune(strings.TrimSpace(s))
@@ -36,16 +51,36 @@ func clip(s string, n int) string {
 }
 
 // Event turns a hook payload into what the hub needs. Prompts, tool inputs
-// and outputs are never forwarded.
+// and outputs are never forwarded; of background tasks only how many
+// subagents run and the opaque ids of running shell commands.
 func Event(pane string, in Input) tmux.HookEvent {
 	msg := in.Message
 	if msg == "" {
 		msg = in.Error
 	}
-	return tmux.HookEvent{
+	e := tmux.HookEvent{
 		Pane: pane, Event: in.Event, Session: in.Session, Transcript: in.Transcript,
 		Tool: clip(in.Tool, 60), NType: clip(in.NType, 40), Message: clip(msg, 120),
+		Agent: in.AgentID != "",
 	}
+	for i, t := range in.Background {
+		if finished[t.Status] {
+			continue
+		}
+		switch t.Type {
+		case "subagent":
+			e.BgAgents++
+		case "shell":
+			if len(e.BgShells) < maxShells {
+				id := clip(t.ID, 40)
+				if id == "" {
+					id = "#" + strconv.Itoa(i)
+				}
+				e.BgShells = append(e.BgShells, id)
+			}
+		}
+	}
+	return e
 }
 
 // DefaultDataDir is <binary dir>/../data, matching the install layout.

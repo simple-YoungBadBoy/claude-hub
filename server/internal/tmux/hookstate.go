@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,7 +18,25 @@ type HookEvent struct {
 	Tool       string `json:"tool,omitempty"`
 	NType      string `json:"ntype,omitempty"`   // notification_type
 	Message    string `json:"message,omitempty"` // notification message, clipped
+	// Agent: the event came from a subagent (the payload has agent_id).
+	Agent bool `json:"agent,omitempty"`
+	// What Stop reports as still running in the background: the number of
+	// subagents and the ids of shell commands. Absent (older Claude Code,
+	// or nothing running) means nothing to wait for.
+	BgAgents int      `json:"bgAgents,omitempty"`
+	BgShells []string `json:"bgShells,omitempty"`
 }
+
+// A turn that ends with background work still running isn't finished:
+// Claude Code wakes the session again when the work is done.
+const (
+	// BgQuiet: a session waiting on background subagents that nothing is
+	// heard from for this long is taken as finished.
+	BgQuiet = 30 * time.Minute
+	// ShellWait: a background shell command is waited for only this long
+	// after it was first reported (it may be a server that never exits).
+	ShellWait = 5 * time.Minute
+)
 
 // Context is how full a session's context window is.
 type Context struct {
@@ -29,7 +48,7 @@ type Context struct {
 
 // paneState is what hooks told us about one pane.
 type paneState struct {
-	state    string // working | tool | waiting | idle | error
+	state    string // working | tool | waiting | idle | error | background
 	detail   string // tool name / permission message
 	session  string
 	transcr  string
@@ -39,6 +58,13 @@ type paneState struct {
 	sum      *Summary
 	ctxKey   string // transcript size+mtime the context was read at
 	sawHooks bool
+
+	// paused: the main conversation stopped while background work runs
+	// (state "background", or "waiting" when a subagent asks meanwhile).
+	paused   bool
+	bgAgents int
+	bgShells []string
+	shellAt  map[string]time.Time // when each shell was first reported
 }
 
 // HookTracker keeps per-pane state from hook events.
@@ -46,9 +72,12 @@ type HookTracker struct {
 	mu    sync.Mutex
 	panes map[string]*paneState
 	last  time.Time
+	now   func() time.Time // the clock; tests replace it
 }
 
-func NewHookTracker() *HookTracker { return &HookTracker{panes: map[string]*paneState{}} }
+func NewHookTracker() *HookTracker {
+	return &HookTracker{panes: map[string]*paneState{}, now: time.Now}
+}
 
 // LastEvent is when any hook event arrived (zero if never).
 func (h *HookTracker) LastEvent() time.Time {
@@ -64,29 +93,34 @@ func (h *HookTracker) Apply(e HookEvent) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.last = time.Now()
+	now := h.now()
+	h.last = now
 	p := h.panes[e.Pane]
 	if p == nil {
 		p = &paneState{state: "idle"}
 		h.panes[e.Pane] = p
 	}
 	p.sawHooks = true
-	p.at = time.Now()
+	p.at = now
 	if e.Session != "" && e.Session != p.session {
 		p.session, p.ctx, p.sum, p.ctxKey = e.Session, nil, nil, ""
+		p.paused, p.bgAgents, p.bgShells, p.shellAt = false, 0, nil, nil
 	}
 	if e.Transcript != "" {
 		p.transcr = e.Transcript
 	}
+	if e.Agent && h.background(p, e) {
+		return
+	}
 	switch e.Event {
 	case "SessionStart":
-		p.state, p.detail = "idle", ""
+		p.state, p.detail, p.paused = "idle", "", false
 	case "UserPromptSubmit", "PostToolUse", "PermissionDenied":
-		p.state, p.detail = "working", ""
+		p.state, p.detail, p.paused = "working", "", false
 	case "PreCompact":
-		p.state, p.detail = "working", "压缩上下文"
+		p.state, p.detail, p.paused = "working", "压缩上下文", false
 	case "PreToolUse":
-		p.state, p.detail = "tool", e.Tool
+		p.state, p.detail, p.paused = "tool", e.Tool, false
 	case "PermissionRequest":
 		p.state, p.detail = "waiting", e.Tool
 	case "Notification":
@@ -97,14 +131,93 @@ func (h *HookTracker) Apply(e HookEvent) {
 			}
 		}
 	case "PostToolUseFailure":
-		p.state, p.detail = "working", "工具出错："+e.Tool
+		p.state, p.detail, p.paused = "working", "工具出错："+e.Tool, false
 	case "StopFailure":
-		p.state, p.detail = "error", e.Message
+		p.state, p.detail, p.paused = "error", e.Message, false
 	case "Stop":
-		p.state, p.detail = "idle", ""
+		p.bgAgents, p.bgShells = e.BgAgents, e.BgShells
+		seen := map[string]time.Time{}
+		for _, id := range e.BgShells {
+			if t, ok := p.shellAt[id]; ok {
+				seen[id] = t
+			} else {
+				seen[id] = now
+			}
+		}
+		p.shellAt = seen
+		p.paused = true
+		h.unpause(p, now) // idle unless background work is left
+		p.stale = 0
 	case "SessionEnd":
 		delete(h.panes, e.Pane)
 	}
+}
+
+// background applies a subagent's event while the main conversation is not
+// running (stopped with background work, or idle as far as we know, e.g.
+// after a hub restart): it shows the work is alive, not a new turn. Returns
+// false when the event should be applied as usual.
+func (h *HookTracker) background(p *paneState, e HookEvent) bool {
+	switch e.Event {
+	case "PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionDenied", "PermissionRequest", "Notification":
+	default:
+		return false
+	}
+	if !p.paused && p.state != "idle" && p.state != "error" {
+		return false // the main conversation is running: as usual
+	}
+	if p.bgAgents == 0 {
+		p.bgAgents = 1 // a subagent is evidently alive; we missed its Stop
+	}
+	p.paused = true
+	switch e.Event {
+	case "PermissionRequest":
+		p.state, p.detail = "waiting", e.Tool
+	case "Notification":
+		if e.NType != "idle_prompt" && (e.NType == "" || strings.Contains(e.NType, "permission") || strings.Contains(e.NType, "elicitation")) {
+			p.state, p.detail = "waiting", e.Message
+		}
+	default:
+		h.unpause(p, p.at)
+	}
+	return true
+}
+
+// unpause puts a paused pane back to waiting on its background work, or
+// idle when there is none left.
+func (h *HookTracker) unpause(p *paneState, now time.Time) {
+	if w := h.waitsFor(p, now); w != "" {
+		p.state, p.detail = "background", w
+	} else {
+		p.state, p.detail, p.paused = "idle", "", false
+	}
+}
+
+// waitsFor describes the background work a paused pane still waits for, or
+// "" if there is none: subagents until nothing was heard for BgQuiet, shell
+// commands for ShellWait after they were first reported.
+func (h *HookTracker) waitsFor(p *paneState, now time.Time) string {
+	agents := p.bgAgents
+	if now.Sub(p.at) > BgQuiet {
+		agents = 0
+	}
+	shells := 0
+	for _, id := range p.bgShells {
+		if t, ok := p.shellAt[id]; ok && now.Sub(t) < ShellWait {
+			shells++
+		}
+	}
+	var parts []string
+	if agents > 0 {
+		parts = append(parts, strconv.Itoa(agents)+" 个子代理")
+	}
+	if shells > 0 {
+		parts = append(parts, strconv.Itoa(shells)+" 个命令")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "等后台任务：" + strings.Join(parts, "、")
 }
 
 // prune forgets panes that no longer exist (killed without SessionEnd).
@@ -129,24 +242,37 @@ func (h *HookTracker) resolve(pane, screen string) (status, detail string, ctx *
 		return "", "", nil, false
 	}
 	st := p.state
+	now := h.now()
 	switch {
+	case st == "background":
+		// stopped with background work: it stays a turn in progress until
+		// Claude Code wakes the session, or there is nothing left to wait for
+		p.stale = 0
+		h.unpause(p, now)
+		st = p.state
 	case (st == "working" || st == "tool") && screen != "working" && screen != "waiting":
 		// Esc interrupts don't fire Stop: trust the screen after ~6s
 		p.stale++
-		if p.stale >= 3 && time.Since(p.at) > 5*time.Second {
+		if p.stale >= 3 && now.Sub(p.at) > 5*time.Second {
 			p.state, p.detail, p.stale = "idle", "", 0
 			st = "idle"
 		}
-	case st == "waiting" && screen == "working" && time.Since(p.at) > 3*time.Second:
+	case st == "waiting" && screen == "working" && now.Sub(p.at) > 3*time.Second:
 		p.state, p.detail = "working", ""
-		st = "working"
+		if p.paused {
+			h.unpause(p, now)
+		}
+		st = p.state
 	case st == "waiting" && screen == "idle":
 		// the dialog is gone without a hook saying so (dismissed with Esc,
 		// or the notification arrived after a quick approval)
 		p.stale++
-		if p.stale >= 3 && time.Since(p.at) > 5*time.Second {
+		if p.stale >= 3 && now.Sub(p.at) > 5*time.Second {
 			p.state, p.detail, p.stale = "idle", "", 0
-			st = "idle"
+			if p.paused { // a subagent asked: back to waiting on the work
+				h.unpause(p, now)
+			}
+			st = p.state
 		}
 	case (st == "idle" || st == "error") && screen == "working":
 		st = "working" // a turn started before hooks were installed
@@ -154,7 +280,7 @@ func (h *HookTracker) resolve(pane, screen string) (status, detail string, ctx *
 		p.stale = 0
 	}
 	status, detail = st, describe(st, p.detail)
-	if st == "tool" {
+	if st == "tool" || st == "background" {
 		status = "working"
 	}
 	transcr, ctxKey := p.transcr, p.ctxKey
@@ -214,7 +340,7 @@ func describe(state, detail string) string {
 			return "运行 " + detail
 		}
 		return "运行工具"
-	case "working":
+	case "working", "background":
 		if detail != "" {
 			return detail
 		}

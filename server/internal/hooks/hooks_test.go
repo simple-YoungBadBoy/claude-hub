@@ -119,3 +119,45 @@ func TestUninstallKeepsUnknownFieldsOfSharedEntries(t *testing.T) {
 		}
 	}
 }
+
+// Real payloads (trimmed) of a turn that ends with a background shell and
+// subagent still running, and of the subagent's own tool call.
+const (
+	stopWithBackground = `{"session_id":"s1","transcript_path":"/t.jsonl","hook_event_name":"Stop","stop_hook_active":false,
+	  "last_assistant_message":"started",
+	  "background_tasks":[{"id":"b0kgi0l0l","type":"shell","status":"running","description":"Background sleep","command":"sleep 25"},
+	    {"id":"a0fbd9bc8a29886f9","type":"subagent","status":"running","description":"Run sleep 8","agent_type":"general-purpose"}],
+	  "session_crons":[{"id":"c1","cron":"0 9 * * *","prompt":"daily"}]}`
+	subagentTool = `{"session_id":"s1","transcript_path":"/t.jsonl","agent_id":"a0fbd9bc8a29886f9","agent_type":"general-purpose",
+	  "hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"sleep 8","description":"Sleep"}}`
+)
+
+func TestEventForwardsBackgroundWorkOnly(t *testing.T) {
+	var in Input
+	if err := json.Unmarshal([]byte(stopWithBackground), &in); err != nil {
+		t.Fatal(err)
+	}
+	e := Event("%1", in)
+	if e.Agent || e.BgAgents != 1 || len(e.BgShells) != 1 || e.BgShells[0] != "b0kgi0l0l" {
+		t.Fatalf("background work: %+v", e)
+	}
+	b, _ := json.Marshal(e)
+	for _, leak := range []string{"sleep", "Background", "started", "general-purpose", "daily", "0 9"} {
+		if strings.Contains(string(b), leak) {
+			t.Fatalf("forwarded %q: %s", leak, b)
+		}
+	}
+
+	in = Input{}
+	json.Unmarshal([]byte(subagentTool), &in)
+	if e := Event("%1", in); !e.Agent || e.Tool != "Bash" || e.BgAgents != 0 || e.BgShells != nil {
+		t.Fatalf("subagent event: %+v", e)
+	}
+
+	// older Claude Code: no background_tasks; finished tasks don't count
+	in = Input{}
+	json.Unmarshal([]byte(`{"hook_event_name":"Stop","background_tasks":[{"id":"x","type":"shell","status":"completed"}]}`), &in)
+	if e := Event("%1", in); e.Agent || e.BgAgents != 0 || e.BgShells != nil {
+		t.Fatalf("nothing running: %+v", e)
+	}
+}
