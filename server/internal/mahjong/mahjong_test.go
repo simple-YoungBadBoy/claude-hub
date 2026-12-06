@@ -179,7 +179,9 @@ func (w *wallet) Spend(n int) error {
 // possible, pass on claims, discard the drawn tile (or a void-suit one).
 func autoplay(t *testing.T, g *Game) View {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	// a watchdog against a deadlock, not a speed limit: under -race on a
+	// busy two-core machine a round has taken more than ten seconds
+	deadline := time.Now().Add(90 * time.Second)
 	for {
 		v := g.View()
 		if v.Phase == "end" {
