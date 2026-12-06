@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, connectEvents, onUnauthorized, Unauthorized } from "./api";
-import type { HubState, MahjongView, PetState, PokerView, Session, Task } from "./types";
+import type { HubState, LimitState, MahjongView, PetState, PokerView, Session, Task } from "./types";
+import { LIMIT_WARN, live, pctText, resetText } from "./limits";
 import { liveTasks, projectOf, sessionProject } from "./tasks";
 import { chime, notify } from "./notify";
 import Login from "./components/Login";
@@ -173,6 +174,17 @@ export default function App() {
         case "tasks":
           setSt((s) => (s ? { ...s, tasks: data as Task[] } : s));
           break;
+        case "limits":
+          setSt((s) => (s ? { ...s, limits: data as LimitState } : s));
+          break;
+        case "limitAlert": {
+          // the server pushes it to phones when nobody is looking; here it is said once by this page
+          const { title, body } = data as { title: string; body: string };
+          chime("ask");
+          void notify(title, body);
+          toast(`${title}，${body}`, true);
+          break;
+        }
         case "status": {
           const { name, from, to } = data as { name: string; from: string; to: string };
           const looking = document.visibilityState === "visible" && document.hasFocus() && viewRef.current.tab === "chat" && viewRef.current.active === name;
@@ -396,6 +408,7 @@ export default function App() {
   const anyWorking = st.sessions.some((s) => s.status === "working");
   const petSignals = { working: anyWorking, waiting: st.sessions.some((s) => s.status === "waiting"), error: st.sessions.some((s) => s.status === "error") };
   const docked = dockWanted && !!active && opened.includes(active);
+  const five = live(st.limits?.fiveHour);
   const counts = {
     working: st.sessions.filter((s) => s.status === "working").length,
     waiting: st.sessions.filter((s) => s.status === "waiting").length,
@@ -506,6 +519,15 @@ export default function App() {
             <span className="tl">用量</span>
           </button>
           <span className="spacer" />
+          {five && (
+            <button
+              className={`limit-chip desktop-only ${five.pct >= LIMIT_WARN ? "warn" : ""}`}
+              title={`5 小时额度已用 ${pctText(five.pct)}，${resetText(five.resetsAt)}（点开看用量）`}
+              onClick={() => setTab("usage")}
+            >
+              5h {pctText(five.pct)}
+            </button>
+          )}
           {wide && tab !== "chat" && (
             <button className={`ghost dock-btn ${dock ? "on" : ""}`} title={dock ? "收起右侧终端" : "在右侧显示终端，边玩边看"} onClick={() => setDock(!dock)}>
               ▥
@@ -557,7 +579,7 @@ export default function App() {
                 onToast={toast}
               />
             )}
-            {tab === "usage" && <Usage onToast={toast} />}
+            {tab === "usage" && <Usage onToast={toast} limits={st.limits} hooks={st.hooks} onOpen={open} />}
             {tab === "poker" && <Poker v={st.poker} onToast={toast} />}
             {tab === "mahjong" && <Mahjong v={st.mahjong} onToast={toast} />}
           </Suspense>

@@ -1,13 +1,17 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"claudehub/internal/hub"
+	"claudehub/internal/limits"
 	"claudehub/internal/task"
 	"claudehub/internal/tmux"
 	"claudehub/internal/workspace"
@@ -181,5 +185,66 @@ func TestWaitTasksLongPoll(t *testing.T) {
 	}
 	if l := r["tasks"].([]task.Task); len(l) != 1 || l[0].State != task.Review {
 		t.Fatalf("tasks %+v", l)
+	}
+}
+
+func TestStatusLineLocalOnly(t *testing.T) {
+	s := &server{token: "tok", hub: hub.New(), limits: limits.New(), pushQ: make(chan func(), 4)}
+	events, cancel := s.hub.Subscribe()
+	defer cancel()
+	h := s.api(s.statusLine)
+	reset := time.Now().Unix() + 3600
+	post := func(remote string, hdr map[string]string, pct int) int {
+		r := httptest.NewRequest("POST", "/api/statusline", strings.NewReader(fmt.Sprintf(`{"fiveHour":{"pct":%d,"resetsAt":%d}}`, pct, reset)))
+		r.RemoteAddr = remote
+		r.Header.Set("Authorization", "Bearer tok")
+		r.Header.Set("X-Hub", "1")
+		for k, v := range hdr {
+			r.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		h(w, r)
+		return w.Code
+	}
+	for _, c := range []struct {
+		name   string
+		remote string
+		hdr    map[string]string
+	}{
+		{"tailnet", "100.64.1.2:5555", nil},
+		{"tailscale serve", "127.0.0.1:5555", map[string]string{"X-Forwarded-For": "100.64.1.2"}},
+		{"forwarded host", "127.0.0.1:5555", map[string]string{"X-Forwarded-Host": "hub.example.ts.net"}},
+	} {
+		if code := post(c.remote, c.hdr, 50); code != http.StatusBadRequest {
+			t.Errorf("%s: %d", c.name, code)
+		}
+	}
+	if s.limits.Get().FiveHour != nil {
+		t.Fatal("a refused report was taken")
+	}
+	if code := post("127.0.0.1:5555", nil, 50); code != http.StatusOK {
+		t.Fatalf("local: %d", code)
+	}
+	if code := post("[::1]:5555", nil, 50); code != http.StatusOK {
+		t.Fatalf("local v6: %d", code)
+	}
+	if w := s.limits.Get().FiveHour; w == nil || w.Pct != 50 || w.ResetsAt != reset {
+		t.Fatalf("state %+v", w)
+	}
+	// one "limits" event for the change, none for the repeat
+	n := 0
+	for len(events) > 0 {
+		if strings.Contains(string(<-events), `"type":"limits"`) {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d limits events", n)
+	}
+	// crossing 80% queues one notification
+	post("127.0.0.1:5555", nil, 85)
+	post("127.0.0.1:5555", nil, 86)
+	if len(s.pushQ) != 1 {
+		t.Fatalf("%d notifications queued", len(s.pushQ))
 	}
 }

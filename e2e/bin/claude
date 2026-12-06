@@ -77,6 +77,12 @@ while IFS= read -r line; do
     hook Stop
     clear
     echo "finished"
+  elif [[ $line == hbig* ]]; then       # a turn that leaves a large context (240k of a 1M window)
+    hook UserPromptSubmit
+    echo '{"type":"assistant","message":{"model":"claude-fake[1m]","content":[{"type":"text","text":"读了很多文件"}],"usage":{"input_tokens":10,"cache_read_input_tokens":230000,"cache_creation_input_tokens":9990,"output_tokens":0}}}' >> "$TRANSCRIPT"
+    hook Stop
+    clear
+    echo "finished"
   elif [[ $line == hbg* ]]; then        # a turn that leaves a subagent running
     hook UserPromptSubmit
     echo "✻ Working… (esc to interrupt)"

@@ -7,10 +7,16 @@ export function fmtK(n: number) {
   return n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : `${Math.round(n / 1000)}k`;
 }
 
+/** The hint for a context that is large in absolute terms (the server decides: tmux.LargeContext). */
+export function largeContextText(c: NonNullable<Session["context"]>) {
+  return `上下文 ${fmtK(c.tokens)}：每次请求都要重读，可以 /compact`;
+}
+
 export function ContextBar({ c }: { c: NonNullable<Session["context"]> }) {
   const level = c.pct >= 85 ? "high" : c.pct >= 70 ? "mid" : "low";
+  const tip = `上下文 ${fmtK(c.tokens)} / ${fmtK(c.limit)}${c.large ? `\n${largeContextText(c)}` : c.pct >= 85 ? "，建议 /compact" : ""}`;
   return (
-    <div className={`ctx ctx-${level}`} title={`上下文 ${fmtK(c.tokens)} / ${fmtK(c.limit)}${c.pct >= 85 ? "，建议 /compact" : ""}`}>
+    <div className={`ctx ctx-${level} ${c.large ? "ctx-large" : ""}`} title={tip}>
       <div className="ctx-fill" style={{ width: `${Math.max(2, c.pct)}%` }} />
       <span>{Math.round(c.pct)}%</span>
     </div>

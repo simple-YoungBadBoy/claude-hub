@@ -119,6 +119,7 @@ func ReadTranscript(path string) (*Context, *Summary) {
 	if best.Tokens > best.Limit || strings.Contains(best.Model, "[1m]") {
 		best.Limit = 1_000_000
 	}
+	best.Large = best.Tokens >= LargeContext
 	best.Pct = float64(best.Tokens) * 100 / float64(best.Limit)
 	if best.Pct > 100 {
 		best.Pct = 100

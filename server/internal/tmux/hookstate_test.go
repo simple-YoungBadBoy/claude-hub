@@ -1,6 +1,7 @@
 package tmux
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -69,6 +70,26 @@ func TestReadContext(t *testing.T) {
 	os.WriteFile(p, []byte(`{"type":"assistant","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":300000}}}`+"\n"), 0o600)
 	if c := ReadContext(p); c.Limit != 1_000_000 {
 		t.Fatalf("1M window not inferred: %+v", c)
+	}
+}
+
+func TestLargeContext(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "t.jsonl")
+	for _, c := range []struct {
+		tokens int
+		model  string
+		large  bool
+	}{
+		{150_000, "claude-opus-5-5", false},
+		{LargeContext - 1, "claude-opus-5-5[1m]", false},
+		{LargeContext, "claude-opus-5-5", true}, // 100% of a 200k window
+		{240_000, "claude-opus-5-5[1m]", true},  // only 24% of a 1M window
+	} {
+		os.WriteFile(p, []byte(fmt.Sprintf(`{"type":"assistant","message":{"model":%q,"usage":{"input_tokens":%d}}}`+"\n", c.model, c.tokens)), 0o600)
+		got := ReadContext(p)
+		if got == nil || got.Large != c.large || got.Tokens != c.tokens {
+			t.Errorf("%d %s: %+v", c.tokens, c.model, got)
+		}
 	}
 }
 

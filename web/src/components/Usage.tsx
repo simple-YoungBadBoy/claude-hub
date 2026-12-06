@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import ServerLoad from "./ServerLoad";
 import { api } from "../api";
-import type { UsageCounts, UsageReport } from "../types";
+import type { HubState, LimitState, LimitWindow, UsageConv, UsageCounts, UsageReport } from "../types";
+import { agoText, hasLimits, LIMIT_WARN, live, pctText, resetText } from "../limits";
 
 export function fmtTokens(n: number) {
   if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
@@ -55,7 +56,114 @@ function Breakdown({ title, rows, path }: { title: string; rows: UsageReport["mo
   );
 }
 
-export default function Usage({ onToast }: { onToast: (m: string, err?: boolean) => void }) {
+function LimitRow({ name, w }: { name: string; w: LimitWindow }) {
+  const level = w.pct >= 95 ? "high" : w.pct >= LIMIT_WARN ? "mid" : "low";
+  return (
+    <div className={`limit-row limit-${level}`}>
+      <span className="limit-name">{name}</span>
+      <div className="limit-bar">
+        <div className="limit-fill" style={{ width: `${Math.max(1, Math.min(100, w.pct))}%` }} />
+      </div>
+      <b className="limit-pct">{pctText(w.pct)}</b>
+      <span className="limit-reset muted small">{resetText(w.resetsAt)}</span>
+    </div>
+  );
+}
+
+/** How much of the subscription's 5-hour and weekly limits is used. */
+function Limits({ limits, ours }: { limits?: LimitState; ours: boolean }) {
+  const [, tick] = useState(0); // "2 小时 10 分后重置" moves on by itself
+  useEffect(() => {
+    const t = setInterval(() => tick((n) => n + 1), 30_000);
+    return () => clearInterval(t);
+  }, []);
+  const five = live(limits?.fiveHour);
+  const seven = live(limits?.sevenDay);
+  return (
+    <section className="usage-block limits">
+      <h4>额度</h4>
+      {hasLimits(limits) ? (
+        <>
+          {five && <LimitRow name="5 小时" w={five} />}
+          {seven && <LimitRow name="每周" w={seven} />}
+          <div className="muted small limit-note">
+            来自 Claude Code 状态栏 · {limits?.at ? `更新于${agoText(limits.at)}` : ""}
+            {!ours && " · 状态栏已经换成别的命令，不再更新（再运行一次 claude-hub hooks install）"}
+          </div>
+        </>
+      ) : (
+        <div className="muted small limit-empty">
+          {ours ? (
+            <p>已接入 Claude Code 状态栏，还没收到额度。</p>
+          ) : (
+            <p>
+              在服务器上运行一次 <code>~/claude-hub/bin/claude-hub hooks install</code>，这里就会显示 5 小时和每周额度（原来的状态栏照常显示）。
+            </p>
+          )}
+          <p>只有订阅账号（Pro / Max）有额度；每个会话收到第一次回复后才有数据。</p>
+        </div>
+      )}
+    </section>
+  );
+}
+
+const kinds = (c: UsageCounts) => `输出 ${fmtTokens(c.output)} · 输入 ${fmtTokens(c.input)} · 缓存写入 ${fmtTokens(c.cacheWrite)} · 缓存读取 ${fmtTokens(c.cacheRead)}`;
+
+/** Today's conversations that cost the most, by estimated price. */
+function Costly({ convs, onOpen }: { convs: UsageConv[]; onOpen: (name: string) => void }) {
+  return (
+    <section className="usage-block costly">
+      <h4>今天最费的对话</h4>
+      {convs.length === 0 ? (
+        <div className="muted small">今天还没有记录</div>
+      ) : (
+        <>
+          <div className="conv-list">
+            {convs.map((c) => {
+              const title = c.title || c.id.slice(0, 8);
+              return (
+                <div key={c.id} className={`conv-row ${c.session ? "live" : ""}`}>
+                  <div className="conv-main">
+                    {c.session ? (
+                      <button className="conv-title link" title={`打开会话 ${c.session}`} onClick={() => onOpen(c.session!)}>
+                        {title}
+                      </button>
+                    ) : (
+                      <span className="conv-title" title={c.id}>
+                        {title}
+                      </span>
+                    )}
+                    <span className="conv-where muted small" title={c.project}>
+                      {c.session && <span className="conv-session">▸ {c.session} · </span>}
+                      {shortPath(c.project)} · {c.model}
+                    </span>
+                    <span className="conv-kinds muted small">{kinds(c)}</span>
+                  </div>
+                  <div className="conv-share" title={`约占今天估算费用的 ${(c.share * 100).toFixed(1)}%`}>
+                    <b>{Math.round(c.share * 100)}%</b>
+                    <div className="conv-share-bar">
+                      <div style={{ width: `${Math.max(2, c.share * 100)}%` }} />
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          <p className="muted small conv-note">按估算费用排序，不是按 token 数：输出和缓存写入比缓存读取贵得多。</p>
+        </>
+      )}
+    </section>
+  );
+}
+
+type Props = {
+  onToast: (m: string, err?: boolean) => void;
+  limits?: LimitState;
+  hooks: HubState["hooks"];
+  onOpen: (name: string) => void;
+};
+
+export default function Usage({ onToast, limits, hooks, onOpen }: Props) {
   const [r, setR] = useState<UsageReport | null>(null);
   const [busy, setBusy] = useState(false);
   const [metric, setMetric] = useState<"total" | "output">("total");
@@ -108,6 +216,8 @@ export default function Usage({ onToast }: { onToast: (m: string, err?: boolean)
         </button>
       </div>
 
+      <Limits limits={limits} ours={r.statusLine ?? !!hooks.statusLine} />
+
       <ServerLoad />
 
       <div className="usage-cards">
@@ -126,6 +236,8 @@ export default function Usage({ onToast }: { onToast: (m: string, err?: boolean)
           </div>
         ))}
       </div>
+
+      <Costly convs={r.convs ?? []} onOpen={onOpen} />
 
       <section className="usage-block">
         <h4 className="usage-days-head">
@@ -162,7 +274,7 @@ export default function Usage({ onToast }: { onToast: (m: string, err?: boolean)
         <Breakdown title="按模型" rows={r.models} />
         <Breakdown title="按项目" rows={r.projects} path />
       </div>
-      <p className="muted small">只统计 token，不折算费用。数据来自服务器上的 ~/.claude/projects。</p>
+      <p className="muted small">只统计 token；「最费的对话」按公开价格的比例估算，不是账单。数据来自服务器上的 ~/.claude/projects。</p>
     </div>
   );
 }

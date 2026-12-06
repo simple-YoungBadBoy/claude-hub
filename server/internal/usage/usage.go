@@ -12,6 +12,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -49,14 +50,72 @@ type Day struct {
 	Counts
 }
 
+// Conv is one conversation's usage today (its subagents included).
+type Conv struct {
+	ID      string  `json:"id"`              // session id (the transcript's file name)
+	Title   string  `json:"title,omitempty"` // the conversation's own title
+	Project string  `json:"project"`
+	Model   string  `json:"model"`             // the model that cost the most in it
+	Cost    float64 `json:"cost"`              // estimated cost, in base-input-token equivalents
+	Share   float64 `json:"share"`             // of today's estimated cost, 0..1
+	Session string  `json:"session,omitempty"` // running tmux session (filled in by the server)
+	Counts
+}
+
 // Report is what the UI shows.
 type Report struct {
 	Today     Counts  `json:"today"`
 	TodaySub  Counts  `json:"todaySub"` // part of Today spent by subagents
 	Models    []Named `json:"models"`   // today
 	Projects  []Named `json:"projects"` // today
-	Days      []Day   `json:"days"`     // oldest first, ends today
+	Convs     []Conv  `json:"convs"`    // today's most expensive conversations
+	TodayCost float64 `json:"todayCost"`
+	Days      []Day   `json:"days"` // oldest first, ends today
 	ScannedAt int64   `json:"scannedAt"`
+}
+
+// TopConvs is how many conversations the report lists.
+const TopConvs = 8
+
+// Price ratios relative to base input tokens, from Anthropic's published
+// pricing: a 5-minute cache write costs 1.25x, a 1-hour one 2x, output 5x
+// on every model. Cache reads cost 0.1x on most models, less on some
+// (cacheReadRatio). Absolute prices are not needed to rank conversations.
+const (
+	ratioWrite5m = 1.25
+	ratioWrite1h = 2
+	ratioOutput  = 5
+)
+
+// cacheReadRatio is the cache-read price relative to base input.
+func cacheReadRatio(model string) float64 {
+	for _, m := range []string{"fable-5-1", "fable-5-2", "mythos-5-1", "mythos-5-2"} {
+		if strings.Contains(model, m) {
+			return 0.025
+		}
+	}
+	for _, m := range []string{"opus-5-5", "sonnet-5-5"} {
+		if strings.Contains(model, m) {
+			return 0.05
+		}
+	}
+	return 0.1
+}
+
+// cost weighs one response's tokens by price. write1h is the part of the
+// cache writes known to use the 1-hour cache; the rest is priced as 5-minute.
+func cost(model string, c Counts, write1h int64) float64 {
+	write1h = min(max(write1h, 0), c.CacheWrite)
+	return float64(c.Input) + ratioWrite5m*float64(c.CacheWrite-write1h) + ratioWrite1h*float64(write1h) +
+		cacheReadRatio(model)*float64(c.CacheRead) + ratioOutput*float64(c.Output)
+}
+
+// conv accumulates one conversation's day.
+type conv struct {
+	Counts
+	cost    float64
+	models  map[string]float64 // cost by model
+	project string
 }
 
 // maxLine bounds memory per line; longer lines (huge tool output) are skipped.
@@ -66,10 +125,11 @@ type bucket struct {
 	total, sub Counts
 	models     map[string]*Counts
 	projects   map[string]*Counts
+	convs      map[string]*conv // by session id
 }
 
 func newBucket() *bucket {
-	return &bucket{models: map[string]*Counts{}, projects: map[string]*Counts{}}
+	return &bucket{models: map[string]*Counts{}, projects: map[string]*Counts{}, convs: map[string]*conv{}}
 }
 
 // Scanner keeps per-file offsets and per-day totals between scans.
@@ -82,6 +142,7 @@ type Scanner struct {
 	mu      sync.Mutex
 	offsets map[string]int64
 	seen    map[string]string // message id → day, for de-duplication
+	titles  map[string]string // session id → the conversation's title
 	days    map[string]*bucket
 	last    time.Time
 	report  Report
@@ -98,7 +159,7 @@ func DefaultRoot() string {
 
 func New(root string) *Scanner {
 	return &Scanner{Root: root, Window: 7, MinEvery: 15 * time.Second, Now: time.Now,
-		offsets: map[string]int64{}, seen: map[string]string{}, days: map[string]*bucket{}}
+		offsets: map[string]int64{}, seen: map[string]string{}, titles: map[string]string{}, days: map[string]*bucket{}}
 }
 
 // Report rescans if the last scan is older than MinEvery.
@@ -149,9 +210,23 @@ func (s *Scanner) scan(now time.Time) {
 		if info.Size() == off {
 			return nil
 		}
-		s.offsets[path] = s.readFrom(path, off, first)
+		s.offsets[path] = s.readFrom(path, off, first, sessionID(s.Root, path))
 		return nil
 	})
+}
+
+// sessionID is the conversation a transcript belongs to: <project>/<id>.jsonl
+// is the conversation itself, <project>/<id>/subagents/… its subagents.
+func sessionID(root, path string) string {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return ""
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) < 2 {
+		return ""
+	}
+	return strings.TrimSuffix(parts[1], ".jsonl")
 }
 
 type record struct {
@@ -160,21 +235,26 @@ type record struct {
 	RequestID   string `json:"requestId"`
 	IsSidechain bool   `json:"isSidechain"`
 	Cwd         string `json:"cwd"`
+	AITitle     string `json:"aiTitle"`
+	CustomTitle string `json:"customTitle"`
 	Message     struct {
 		ID    string `json:"id"`
 		Model string `json:"model"`
 		Usage *struct {
-			Input       int64 `json:"input_tokens"`
-			Output      int64 `json:"output_tokens"`
-			CacheRead   int64 `json:"cache_read_input_tokens"`
-			CacheCreate int64 `json:"cache_creation_input_tokens"`
+			Input         int64 `json:"input_tokens"`
+			Output        int64 `json:"output_tokens"`
+			CacheRead     int64 `json:"cache_read_input_tokens"`
+			CacheCreate   int64 `json:"cache_creation_input_tokens"`
+			CacheCreation *struct {
+				Write1h int64 `json:"ephemeral_1h_input_tokens"`
+			} `json:"cache_creation"`
 		} `json:"usage"`
 	} `json:"message"`
 }
 
 // readFrom consumes complete lines after off and returns the new offset
 // (a trailing partial line is left for the next scan).
-func (s *Scanner) readFrom(path string, off int64, firstDay string) int64 {
+func (s *Scanner) readFrom(path string, off int64, firstDay, id string) int64 {
 	f, err := os.Open(path)
 	if err != nil {
 		return off
@@ -209,14 +289,23 @@ func (s *Scanner) readFrom(path string, off int64, firstDay string) int64 {
 			line = append(buf, chunk...)
 		}
 		if !long {
-			s.line(line, sub, firstDay)
+			s.line(line, sub, firstDay, id)
 		}
 		long, buf = false, nil
 		lineStart = off
 	}
 }
 
-func (s *Scanner) line(line []byte, sub bool, firstDay string) {
+var (
+	aiTitleType     = []byte(`"type":"ai-title"`)
+	customTitleType = []byte(`"type":"custom-title"`)
+)
+
+func (s *Scanner) line(line []byte, sub bool, firstDay, id string) {
+	if !sub && id != "" && (bytes.Contains(line, aiTitleType) || bytes.Contains(line, customTitleType)) {
+		s.title(line, id)
+		return
+	}
 	if !bytes.Contains(line, []byte(`"usage"`)) || !bytes.Contains(line, []byte(`"assistant"`)) {
 		return
 	}
@@ -263,6 +352,40 @@ func (s *Scanner) line(line []byte, sub bool, firstDay string) {
 		project = "unknown"
 	}
 	addTo(b.projects, project, c)
+	if id == "" {
+		return
+	}
+	var write1h int64
+	if u.CacheCreation != nil {
+		write1h = u.CacheCreation.Write1h
+	}
+	cv := b.convs[id]
+	if cv == nil {
+		cv = &conv{models: map[string]float64{}}
+		b.convs[id] = cv
+	}
+	w := cost(model, c, write1h)
+	cv.add(c)
+	cv.cost += w
+	cv.models[model] += w
+	if cv.project == "" || (!sub && !rec.IsSidechain && rec.Cwd != "") {
+		cv.project = project
+	}
+}
+
+// title keeps a conversation's latest title; one the user gave (/rename)
+// wins over the AI one.
+func (s *Scanner) title(line []byte, id string) {
+	var rec record
+	if json.Unmarshal(line, &rec) != nil {
+		return
+	}
+	switch {
+	case rec.Type == "custom-title" && rec.CustomTitle != "":
+		s.titles[id] = "\x00" + rec.CustomTitle // marked: not replaced by AI titles
+	case rec.Type == "ai-title" && rec.AITitle != "" && !strings.HasPrefix(s.titles[id], "\x00"):
+		s.titles[id] = rec.AITitle
+	}
 }
 
 func addTo(m map[string]*Counts, k string, c Counts) {
@@ -298,9 +421,43 @@ func (s *Scanner) build(now time.Time) Report {
 		}
 		r.Days = append(r.Days, day)
 	}
+	r.Convs = []Conv{}
 	if b := s.days[dayOf(now)]; b != nil {
 		r.Today, r.TodaySub = b.total, b.sub
 		r.Models, r.Projects = rows(b.models), rows(b.projects)
+		r.Convs, r.TodayCost = s.topConvs(b)
 	}
 	return r
+}
+
+// topConvs ranks the day's conversations by estimated cost.
+func (s *Scanner) topConvs(b *bucket) ([]Conv, float64) {
+	var total float64
+	out := make([]Conv, 0, len(b.convs))
+	for id, c := range b.convs {
+		total += c.cost
+		var model string
+		for m, w := range c.models {
+			if w > c.models[model] || (w == c.models[model] && m < model) {
+				model = m
+			}
+		}
+		out = append(out, Conv{ID: id, Title: strings.TrimPrefix(s.titles[id], "\x00"), Project: c.project, Model: model, Cost: c.cost, Counts: c.Counts})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Cost != out[j].Cost {
+			return out[i].Cost > out[j].Cost
+		}
+		return out[i].ID < out[j].ID
+	})
+	if len(out) > TopConvs {
+		out = out[:TopConvs]
+	}
+	for i := range out {
+		if total > 0 {
+			out[i].Share = out[i].Cost / total
+		}
+		out[i].Cost = math.Round(out[i].Cost)
+	}
+	return out, math.Round(total)
 }

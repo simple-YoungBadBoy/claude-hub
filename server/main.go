@@ -32,6 +32,7 @@ import (
 
 	"claudehub/internal/hooks"
 	"claudehub/internal/hub"
+	"claudehub/internal/limits"
 	"claudehub/internal/mahjong"
 	"claudehub/internal/pet"
 	"claudehub/internal/poker"
@@ -67,6 +68,7 @@ type server struct {
 	mahjong *mahjong.Game
 	pet     *pet.Pet
 	usage   *usage.Scanner
+	limits  *limits.Tracker
 	tasks   *task.Manager
 	push    *webpush.Pusher // nil if the VAPID key couldn't be set up
 	looked  atomic.Int64    // unix ms when an open page last said someone is looking
@@ -84,6 +86,8 @@ func main() {
 		case "hooks":
 			hooksCmd(os.Args[2:])
 			return
+		case "statusline": // Claude Code's status line command (see hooks/statusline.go)
+			os.Exit(hooks.RunStatusline(os.Stdin, os.Stdout, os.Stderr))
 		case "task": // dispatch and follow tasks from a shell (see taskcli)
 			os.Exit(taskcli.Main(os.Args[2:]))
 		}
@@ -96,6 +100,7 @@ func main() {
 	escMs := flag.Int("tmux-escape-time", 10, "lower tmux's escape-time to this many ms if it is still the 500ms default (Esc reacts at once); -1 leaves it alone")
 	mjBotMs := flag.Int("mahjong-bot-ms", -1, "fixed thinking time of the mahjong bots in ms; for tests")
 	taskGitMs := flag.Int("task-git-ms", 10000, "how often to re-read the git state of tasks' worktrees, in ms")
+	usageMs := flag.Int("usage-rescan-ms", 15000, "the usage page reuses a scan of the transcripts younger than this, in ms")
 	version := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 	if *version {
@@ -123,6 +128,15 @@ func main() {
 	s.up.EnableCompression = true
 	s.mon.Hooks = tmux.NewHookTracker()
 	s.usage = usage.New(usage.DefaultRoot())
+	s.usage.MinEvery = time.Duration(max(*usageMs, 0)) * time.Millisecond
+	s.limits = limits.New()
+	go func() {
+		for range time.Tick(30 * time.Second) {
+			if s.limits.Expire() {
+				s.hub.Publish("limits", s.limits.Get())
+			}
+		}
+	}()
 	if err := os.MkdirAll(s.dataDir, 0o700); err != nil {
 		log.Fatal(err)
 	}
@@ -728,12 +742,11 @@ func (s *server) routes(mux *http.ServeMux) {
 		term.Serve(ws, name, c, rw)
 	})
 	mux.HandleFunc("GET /ws/events", s.events)
-	mux.HandleFunc("GET /api/usage", s.api(func(r *http.Request) (any, error) { return s.usage.Report(), nil }))
+	mux.HandleFunc("GET /api/usage", s.api(func(r *http.Request) (any, error) { return s.usageReport(), nil }))
 	mux.HandleFunc("POST /api/hook", s.api(func(r *http.Request) (any, error) {
 		// only the local `claude-hub hook` client posts here
-		// (tailscale serve also connects from loopback, but marks it forwarded)
-		if !loopback(r) || r.Header.Get("X-Forwarded-For") != "" {
-			return nil, errors.New("hooks are accepted from localhost only")
+		if err := localOnly(r); err != nil {
+			return nil, err
 		}
 		var e tmux.HookEvent
 		if err := decode(r, &e); err != nil {
@@ -743,6 +756,7 @@ func (s *server) routes(mux *http.ServeMux) {
 		s.mon.Nudge() // coalesced: a burst of hooks costs one poll
 		return nil, nil
 	}))
+	mux.HandleFunc("POST /api/statusline", s.api(s.statusLine))
 
 	// poker
 	mux.HandleFunc("POST /api/poker/start", s.api(func(r *http.Request) (any, error) { return nil, s.table.StartHand() }))
@@ -825,7 +839,88 @@ func (s *server) state() map[string]any {
 		"dirs":     s.dirs(),
 		"tasks":    s.tasks.List(),
 		"hooks":    s.hooksInfo(),
+		"limits":   s.limits.Get(),
 	}
+}
+
+// localOnly admits only clients on this machine: the `claude-hub hook` and
+// `claude-hub statusline` commands. tailscale serve also connects from
+// loopback, but marks the request as forwarded.
+func localOnly(r *http.Request) error {
+	if !loopback(r) || r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Forwarded-Host") != "" {
+		return errors.New("accepted from localhost only")
+	}
+	return nil
+}
+
+// statusLine takes the rate limits `claude-hub statusline` forwards. The
+// status line runs after every reply, so the page hears only of changes.
+func (s *server) statusLine(r *http.Request) (any, error) {
+	if err := localOnly(r); err != nil {
+		return nil, err
+	}
+	var rep limits.Report
+	if err := decode(r, &rep); err != nil {
+		return nil, err
+	}
+	changed, alerts := s.limits.Update(rep)
+	if changed {
+		s.hub.Publish("limits", s.limits.Get())
+	}
+	for _, a := range alerts {
+		title, body := a.Text(time.Now())
+		s.hub.Publish("limitAlert", map[string]string{"title": title, "body": body})
+		select {
+		case s.pushQ <- func() { s.pushNotice(title, body, "limits") }:
+		default:
+			log.Printf("push: queue full, dropped %q", title)
+		}
+	}
+	return nil, nil
+}
+
+// pushNotice sends a notification that is not about one session, unless
+// someone is looking at an open page (it is shown there).
+func (s *server) pushNotice(title, body, tag string) {
+	if s.push == nil || s.push.Count() == 0 || time.Since(time.UnixMilli(s.looked.Load())) < 45*time.Second {
+		return
+	}
+	s.push.SendAll(webpush.Message{Title: title, Body: body, Tag: tag})
+}
+
+// usageAnswer is /api/usage: the report, and whether our status line is in
+// place (the page polls this, so a change in settings.json shows up there).
+type usageAnswer struct {
+	usage.Report
+	StatusLine bool `json:"statusLine"`
+}
+
+// usageReport is today's usage with each conversation that belongs to a
+// running session named after it.
+func (s *server) usageReport() usageAnswer {
+	ours, _ := hooks.StatusLineInfo(hooks.SettingsPath())
+	r := s.usage.Report()
+	if len(r.Convs) == 0 {
+		return usageAnswer{r, ours}
+	}
+	byID := map[string]tmux.Session{}
+	for _, x := range s.mon.Sessions() {
+		if x.Transcript != "" {
+			byID[strings.TrimSuffix(filepath.Base(x.Transcript), ".jsonl")] = x
+		}
+	}
+	convs := make([]usage.Conv, len(r.Convs)) // the report is shared: copy
+	copy(convs, r.Convs)
+	for i, c := range convs {
+		if x, ok := byID[c.ID]; ok {
+			convs[i].Session = x.Name
+			if convs[i].Title == "" && x.Summary != nil {
+				convs[i].Title = x.Summary.Title
+			}
+		}
+	}
+	r.Convs = convs
+	return usageAnswer{r, ours}
 }
 
 // pushTransition sends "finished / needs you / error" to subscribed devices,
@@ -1054,7 +1149,8 @@ func (s *server) waitAnswer(list []task.Task, done bool) map[string]any {
 func (s *server) hooksInfo() map[string]any {
 	n, total := hooks.Installed(hooks.SettingsPath())
 	last := s.mon.Hooks.LastEvent()
-	info := map[string]any{"installed": n, "total": total}
+	ours, _ := hooks.StatusLineInfo(hooks.SettingsPath())
+	info := map[string]any{"installed": n, "total": total, "statusLine": ours}
 	if !last.IsZero() {
 		info["lastEvent"] = last.Unix()
 	}
@@ -1073,11 +1169,16 @@ func hooksCmd(args []string) {
 		if err != nil {
 			log.Fatal(err)
 		}
-		backup, err := hooks.Install(path, cmd)
+		scmd, err := hooks.StatusCommand()
+		if err != nil {
+			log.Fatal(err)
+		}
+		backup, status, err := hooks.InstallAll(path, cmd, scmd, hooks.RecordPath(hooks.DataDir()))
 		if err != nil {
 			log.Fatal(err)
 		}
 		fmt.Printf("已在 %s 安装 Claude Hub hooks（%d 个事件）\n命令：%s\n", path, len(hooks.Events), cmd)
+		fmt.Println(status + "（订阅账号的 5 小时 / 每周额度从这里读）")
 		if backup != "" {
 			fmt.Printf("原文件备份：%s\n", backup)
 		}
@@ -1092,11 +1193,14 @@ func hooksCmd(args []string) {
 		fmt.Println(msg)
 		fmt.Println("新开的 Claude 会话立即生效；已在运行的会话需要重启 claude 才会加载。")
 	case "uninstall":
-		backup, err := hooks.Uninstall(path)
+		backup, status, err := hooks.UninstallAll(path, hooks.RecordPath(hooks.DataDir()))
 		if err != nil {
 			log.Fatal(err)
 		}
 		fmt.Printf("已从 %s 移除 Claude Hub hooks（其他设置未动）\n", path)
+		if status != "" {
+			fmt.Println(status)
+		}
 		if backup != "" {
 			fmt.Printf("原文件备份：%s\n", backup)
 		}
@@ -1110,6 +1214,21 @@ func hooksCmd(args []string) {
 	case "status":
 		n, total := hooks.Installed(path)
 		fmt.Printf("%s: Claude Hub hooks %d/%d\n", path, n, total)
+		switch ours, other := hooks.StatusLineInfo(path); {
+		case ours:
+			prev := hooks.PreviousStatusLine(path, hooks.RecordPath(hooks.DataDir()))
+			if prev == "" {
+				prev = "无"
+			}
+			fmt.Printf("状态栏：已接入，额度会显示在用量页（原来的状态栏：%s）\n", prev)
+		case other != "":
+			if r := []rune(other); len(r) > 60 { // another tool's command can be thousands of characters
+				other = string(r[:60]) + "…"
+			}
+			fmt.Printf("状态栏：现在是别的命令（%s），额度不会更新；hooks install 会接入并照常显示它\n", other)
+		default:
+			fmt.Println("状态栏：没接入，额度不会更新（hooks install 会接入）")
+		}
 		if cp := hooks.CommandPath(path); hooks.CommandInstalled(cp) {
 			fmt.Printf("%s: /dispatch 已安装\n", cp)
 		} else {

@@ -165,13 +165,20 @@ func save(path string, settings map[string]json.RawMessage) (backup string, err 
 
 // Install adds our hook to every event (replacing older copies of ours).
 func Install(path, command string) (backup string, err error) {
+	backup, _, err = InstallAll(path, command, "", "")
+	return backup, err
+}
+
+// InstallAll adds our hooks and, when statusCommand is set, makes it the
+// status line, recording the previous one in recordFile first.
+func InstallAll(path, command, statusCommand, recordFile string) (backup, status string, err error) {
 	settings, err := load(path)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	byEvent, err := strip(settings["hooks"])
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	for _, ev := range Events {
 		e := entry{Hooks: []hook{{Type: "command", Command: command, Timeout: 5}}}
@@ -183,29 +190,60 @@ func Install(path, command string) (backup string, err error) {
 	}
 	h, _ := json.Marshal(byEvent)
 	settings["hooks"] = h
-	return save(path, settings)
+	if statusCommand != "" {
+		if status, err = setStatusLine(settings, path, statusCommand, recordFile); err != nil {
+			return "", "", err
+		}
+	}
+	backup, err = save(path, settings)
+	return backup, status, err
 }
 
 // Uninstall removes only our entries.
 func Uninstall(path string) (backup string, err error) {
+	backup, _, err = UninstallAll(path, "")
+	return backup, err
+}
+
+// UninstallAll removes our hooks and, with a recordFile, puts the status
+// line recorded at install time back (exactly as it was).
+func UninstallAll(path, recordFile string) (backup, status string, err error) {
 	settings, err := load(path)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	if _, ok := settings["hooks"]; !ok {
-		return "", nil
+	changed := false
+	if _, ok := settings["hooks"]; ok {
+		byEvent, err := strip(settings["hooks"])
+		if err != nil {
+			return "", "", err
+		}
+		if len(byEvent) == 0 {
+			delete(settings, "hooks")
+		} else {
+			h, _ := json.Marshal(byEvent)
+			settings["hooks"] = h
+		}
+		changed = true
 	}
-	byEvent, err := strip(settings["hooks"])
-	if err != nil {
-		return "", err
+	if recordFile != "" {
+		c, msg, err := restoreStatusLine(settings, path, recordFile)
+		if err != nil {
+			return "", "", err
+		}
+		changed, status = changed || c, msg
 	}
-	if len(byEvent) == 0 {
-		delete(settings, "hooks")
-	} else {
-		h, _ := json.Marshal(byEvent)
-		settings["hooks"] = h
+	if changed {
+		if backup, err = save(path, settings); err != nil {
+			return "", "", err
+		}
 	}
-	return save(path, settings)
+	if recordFile != "" {
+		if err := forgetStatusLine(path, recordFile); err != nil {
+			return backup, status, err
+		}
+	}
+	return backup, status, nil
 }
 
 // Installed reports which of our events are present.

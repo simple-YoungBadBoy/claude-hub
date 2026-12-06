@@ -4,7 +4,7 @@ import { loadDraft, loadPref, onDraft, saveDraft, savePref } from "../prefs";
 import { childrenLine, childTasks, gitLine, liveTasks, notCleanWhy, projectOf, requestInspect, sessionProject, taskStateText } from "../tasks";
 import type { Session, Task } from "../types";
 import PromptCard from "./PromptCard";
-import { age, base, clearField, ContextBar, shortPath, statusText } from "./SessionBits";
+import { age, base, clearField, ContextBar, largeContextText, shortPath, statusText } from "./SessionBits";
 import TaskComposer from "./TaskComposer";
 
 // 总览: every Claude session as a card. Answer its question and send it a
@@ -228,6 +228,25 @@ function Card({ s, task, kids, live, onOpen, onToast }: CardProps) {
         </div>
       )}
       {s.context && <ContextBar c={s.context} />}
+      {s.context?.large && (
+        <div className="ctx-hint small">
+          <span>{largeContextText(s.context)}</span>
+          {s.status === "idle" && (
+            <button
+              className="ghost ctx-compact"
+              title="把 /compact 发给这个会话：压缩上下文，之后每次请求更省"
+              onClick={() =>
+                void api(`${path}/send`, { text: "/compact" }).then(
+                  () => onToast(`已发 /compact 给 ${s.name}`),
+                  (e) => onToast(`发送失败：${(e as Error).message}`, true),
+                )
+              }
+            >
+              /compact
+            </button>
+          )}
+        </div>
+      )}
       {task?.state === "review" && <ReviewActions task={task} s={s} onOpen={onOpen} onToast={onToast} />}
       <PromptCard
         className="board-prompt"

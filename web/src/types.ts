@@ -8,7 +8,7 @@ export type Session = {
   status: "" | "idle" | "working" | "waiting" | "error";
   paneId: string;
   activity: string;
-  context?: { tokens: number; limit: number; pct: number; model?: string };
+  context?: { tokens: number; limit: number; pct: number; model?: string; large?: boolean };
   hooked: boolean;
   prompt?: { question: string; detail?: string[]; options: { key: string; label: string }[] };
   summary?: { title?: string; last?: string };
@@ -144,8 +144,12 @@ export type HubState = {
   hats: Hat[];
   dirs: string[];
   tasks?: Task[]; // missing in a state cached by an older version
-  hooks: { installed: number; total: number; lastEvent?: number };
+  hooks: { installed: number; total: number; lastEvent?: number; statusLine?: boolean };
+  limits?: LimitState; // missing in a state cached by an older version
 };
+
+export type LimitWindow = { pct: number; resetsAt: number };
+export type LimitState = { fiveHour?: LimitWindow; sevenDay?: LimitWindow; at?: number };
 
 export type UsageCounts = { input: number; output: number; cacheRead: number; cacheWrite: number; messages: number };
 export type UsageReport = {
@@ -154,5 +158,17 @@ export type UsageReport = {
   models: (UsageCounts & { name: string })[];
   projects: (UsageCounts & { name: string })[];
   days: (UsageCounts & { day: string })[];
+  convs?: UsageConv[]; // today's most expensive conversations
+  todayCost?: number;
+  statusLine?: boolean; // our status line is in settings.json
   scannedAt: number;
+};
+export type UsageConv = UsageCounts & {
+  id: string;
+  title?: string;
+  project: string;
+  model: string;
+  cost: number; // estimated, in base-input-token equivalents
+  share: number; // of today's estimated cost, 0..1
+  session?: string; // the running session it belongs to
 };

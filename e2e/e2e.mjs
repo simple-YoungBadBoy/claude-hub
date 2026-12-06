@@ -5,7 +5,7 @@
 //   E2E_HEADED=1 node e2e/e2e.mjs
 //
 // Screenshots land in e2e/out/ — look at them when the UI changed.
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, mkdirSync, writeFileSync, appendFileSync, existsSync, rmSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, dirname } from "node:path";
@@ -65,7 +65,7 @@ const env = {
 delete env.TMUX;
 let serverLog = "";
 const startServer = () => {
-  const p = spawn(bin, ["-addr", `127.0.0.1:${port}`, "-data", data, "-tmux-socket", socket, "-cmd", fake, "-mahjong-bot-ms", "40", "-task-git-ms", "700"], {
+  const p = spawn(bin, ["-addr", `127.0.0.1:${port}`, "-data", data, "-tmux-socket", socket, "-cmd", fake, "-mahjong-bot-ms", "40", "-task-git-ms", "700", "-usage-rescan-ms", "300"], {
     stdio: ["ignore", "pipe", "pipe"],
     env,
   });
@@ -927,6 +927,101 @@ try {
     assert(sys.sessions.some((x) => x.name === "renamed" && x.rss > 0 && x.procs > 0), "memory of each tmux session's processes");
     await page.waitForSelector('.sl-sessions td:has-text("renamed")');
     await page.screenshot({ path: join(out, "4-usage.png") });
+
+    log("usage: 今天最费的对话 ranked by estimated cost, titled, linked to its running session");
+    const resp = (id, model, u) =>
+      JSON.stringify({ type: "assistant", timestamp: new Date().toISOString(), requestId: `req_${id}`, cwd: "/tmp/e2e-proj", message: { id: `msg_${id}`, model, usage: u } }) + "\n";
+    // the transcript of the running session "renamed" (hooks named it): fewer tokens, but output
+    writeFileSync(join(dir, "fake-transcript.jsonl"), '{"type":"ai-title","aiTitle":"贵的对话"}\n' + resp("big", "claude-e2e-big", { input_tokens: 0, output_tokens: 10000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }));
+    // many more tokens, all cheap cache reads
+    writeFileSync(join(dir, "cheap.jsonl"), '{"type":"ai-title","aiTitle":"读得多但便宜"}\n' + resp("cheap", "claude-e2e", { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 400000, cache_creation_input_tokens: 0 }));
+    await until(async () => {
+      await page.click('.usage-head button:has-text("刷新")');
+      return (await page.locator(".conv-row").count()) === 3;
+    }, "three conversations listed");
+    const convTitles = await page.locator(".conv-row .conv-title").allTextContents();
+    assert(convTitles.join("|") === "贵的对话|读得多但便宜|s", `ordered by estimated cost, not raw tokens: ${convTitles}`);
+    await page.waitForSelector('.conv-row:first-child .conv-where:has-text("▸ renamed")');
+    await page.waitForSelector('.conv-row:first-child .conv-kinds:has-text("输出 10.0k")');
+    await page.waitForSelector('.conv-note:has-text("按估算费用排序")');
+    const uc = await api("/api/usage");
+    assert(uc.convs[0].session === "renamed" && uc.convs[0].share > 0.4 && uc.convs[1].session === undefined, `conversation shares: ${JSON.stringify(uc.convs)}`);
+    await page.click('.conv-row:first-child button.conv-title');
+    await page.waitForSelector('nav.tabs button.on:has-text("对话")');
+    await page.waitForSelector(".session.active >> text=renamed");
+
+    log("limits: before the status line is connected, the 额度 block says how");
+    await page.click('nav.tabs button:has-text("用量")');
+    await page.waitForSelector('.limits .limit-empty:has-text("hooks install")');
+    assert(!(await page.locator(".limit-chip").count()), "no top-bar reading without data");
+
+    log("limits: hooks install takes the status line over and chains the user's own");
+    const theirs = { type: "command", command: `cat > '${join(data, "sl-stdin.json")}'; printf 'their line'`, padding: 1 };
+    writeFileSync(join(claudeConfig, "settings.json"), JSON.stringify({ model: "opus", statusLine: theirs }, null, 2));
+    const slInst = hooksCli("install");
+    assert(slInst.includes("状态栏") && hooksCli("install").includes("状态栏"), `install mentions the status line: ${slInst}`);
+    const slSettings = JSON.parse(readFileSync(join(claudeConfig, "settings.json"), "utf8"));
+    assert(slSettings.statusLine.command === `${bin} statusline` && slSettings.statusLine.padding === 1 && slSettings.model === "opus", `ours in place: ${JSON.stringify(slSettings.statusLine)}`);
+    assert(hooksCli("status").includes("状态栏：已接入") && hooksCli("status").includes("their line"), "status names the chained status line");
+    await page.click('.usage-head button:has-text("刷新")'); // the page re-reads it with the usage
+    await page.waitForSelector('.limits .limit-empty:has-text("已接入")', { timeout: 10000 });
+    const now = Math.floor(Date.now() / 1000);
+    const slPayload = (five) =>
+      JSON.stringify({
+        session_id: "fake-1", model: { id: "claude-opus-5-5", display_name: "Opus" },
+        context_window: { total_input_tokens: 1000, context_window_size: 200000 },
+        rate_limits: { five_hour: { used_percentage: five, resets_at: now + 2 * 3600 + 10 * 60 + 30 }, seven_day: { used_percentage: 23.5, resets_at: now + 4 * 86400 } },
+      });
+    const statusline = (input) => spawnSync(bin, ["statusline"], { env: { ...env, TMUX_PANE: "%0" }, input, encoding: "utf8", timeout: 5000 });
+    const sl1 = statusline(slPayload(42));
+    assert(sl1.status === 0 && sl1.stdout === "their line", `the user's status line passes through: ${JSON.stringify(sl1)}`);
+    assert(readFileSync(join(data, "sl-stdin.json"), "utf8") === slPayload(42), "it got the same stdin");
+    await page.waitForSelector('.limit-row:has-text("5 小时") .limit-pct:has-text("42%")');
+    await page.waitForSelector('.limit-row:has-text("5 小时") .limit-reset:has-text("2 小时 10 分后重置")');
+    await page.waitForSelector('.limit-row:has-text("每周") .limit-pct:has-text("24%")');
+    await page.waitForSelector('.limit-note:has-text("更新于刚刚")');
+    await page.waitForSelector('.limit-chip:has-text("5h 42%"):not(.warn)');
+    assert((await api("/api/state")).limits.fiveHour.pct === 42, "limits in /api/state");
+    await page.screenshot({ path: join(out, "4b-usage-limits.png") });
+    // a session without rate limits (API key) changes nothing; past 80% the reading warns once
+    assert(statusline(JSON.stringify({ session_id: "x" })).stdout === "their line", "no limits: still their line");
+    statusline(slPayload(86));
+    await page.waitForSelector(".limit-chip.warn:has-text('5h 86%')");
+    await page.waitForSelector('.toast:has-text("5 小时额度已用 86%")');
+    statusline(slPayload(87));
+    await page.waitForTimeout(500);
+    assert((await page.locator('.toast:has-text("5 小时额度已用")').count()) === 1, "one notice per threshold and window");
+    await page.click(".theme-btn");
+    await page.waitForTimeout(300);
+    await page.screenshot({ path: join(out, "4b-usage-limits-light.png") });
+    await page.click(".theme-btn");
+    await page.click('nav.tabs button:has-text("德州")');
+    await page.click(".limit-chip");
+    await page.waitForSelector('nav.tabs button.on:has-text("用量")');
+
+    log("limits: uninstall puts the user's status line back exactly");
+    hooksCli("uninstall");
+    const restored = JSON.parse(readFileSync(join(claudeConfig, "settings.json"), "utf8"));
+    assert(JSON.stringify(restored.statusLine) === JSON.stringify(theirs) && restored.model === "opus" && !restored.hooks, `restored: ${JSON.stringify(restored)}`);
+    await page.click('.usage-head button:has-text("刷新")');
+    await page.waitForSelector('.limit-note:has-text("不再更新")', { timeout: 10000 });
+
+    log("large context: a hint on the card and in the sidebar, one-tap /compact when idle");
+    await api("/api/sessions/renamed/send", { text: "hbig" });
+    await until(async () => (await api("/api/state")).sessions.find((x) => x.name === "renamed")?.context?.large, "context marked large");
+    await page.click('nav.tabs button:has-text("总览")');
+    const bigCard = page.locator('.board-card[data-session="renamed"]');
+    await bigCard.locator('.ctx-hint:has-text("上下文 240k：每次请求都要重读")').waitFor();
+    assert((await bigCard.locator(".ctx span").textContent()) === "24%", "the bar still shows the share of the 1M window");
+    const sideTip = await page.locator('.session:has-text("renamed") .ctx').getAttribute("title");
+    assert(sideTip.includes("每次请求都要重读"), `sidebar tooltip: ${sideTip}`);
+    await bigCard.locator("button.ctx-compact").waitFor({ timeout: 10000 });
+    assert(!screen("renamed").includes("got: /compact"), "screen cleared by the turn");
+    await bigCard.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: join(out, "8-board-large-context.png") });
+    await bigCard.locator("button.ctx-compact").click();
+    await until(() => screen("renamed").includes("got: /compact"), "/compact reached the session");
+    await page.click('nav.tabs button:has-text("用量")');
   }
 
   log("pet: feed spends chips");
@@ -1039,7 +1134,18 @@ try {
     await m.tap('nav.tabs button:has-text("用量")');
     await m.waitForSelector(".usage-card.big");
     await m.waitForSelector(".live-strip .live-item");
+    await m.waitForSelector('.limit-row:has-text("5 小时")');
+    await m.waitForSelector(".conv-row");
+    const uw = await m.evaluate(() => [document.documentElement.scrollWidth, innerWidth]);
+    assert(uw[0] <= uw[1], `usage fits the phone width (${uw})`);
+    assert(!(await m.locator(".limit-chip").isVisible()), "no top-bar reading on the phone");
     await m.screenshot({ path: join(out, "5-phone-usage.png") });
+    await m.locator(".costly").scrollIntoViewIfNeeded();
+    await m.screenshot({ path: join(out, "5-phone-usage-costly.png") });
+    await m.evaluate(() => (document.documentElement.dataset.theme = "light"));
+    await m.locator(".limits").scrollIntoViewIfNeeded();
+    await m.screenshot({ path: join(out, "5-phone-usage-light.png") });
+    await m.evaluate(() => (document.documentElement.dataset.theme = "dark"));
     await m.tap('nav.tabs button:has-text("总览")');
     await m.waitForSelector('.board-card:has-text("renamed") .board-reply textarea');
     const bw = await m.evaluate(() => [document.documentElement.scrollWidth, innerWidth]);

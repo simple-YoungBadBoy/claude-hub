@@ -44,7 +44,14 @@ type Context struct {
 	Limit  int     `json:"limit"`
 	Pct    float64 `json:"pct"` // 0..100
 	Model  string  `json:"model,omitempty"`
+	// Large: every request re-reads this much, whatever the window size
+	Large bool `json:"large,omitempty"`
 }
+
+// LargeContext is the context size, in tokens, from which a session is
+// pointed at /compact: each request re-reads all of it (and is billed for
+// it), even when a 1M window shows it as a small percentage.
+const LargeContext = 200_000
 
 // paneState is what hooks told us about one pane.
 type paneState struct {
