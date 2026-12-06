@@ -54,11 +54,25 @@ export function loadDraft(session: string): string {
   }
 }
 
-export function saveDraft(session: string, text: string) {
+type DraftSub = (session: string, text: string, from: unknown) => void;
+const draftSubs = new Set<DraftSub>();
+
+/**
+ * Keeps the draft and tells the other inputs of the same session (the
+ * terminal's input bar, the overview card) so they show the same text.
+ * `from` is the writer, which isn't told about its own change.
+ */
+export function saveDraft(session: string, text: string, from?: unknown) {
   try {
     if (text.trim()) localStorage.setItem(DRAFT_KEY + session, text);
     else localStorage.removeItem(DRAFT_KEY + session);
   } catch {
     /* storage unavailable */
   }
+  draftSubs.forEach((f) => f(session, text, from));
+}
+
+export function onDraft(f: DraftSub) {
+  draftSubs.add(f);
+  return () => void draftSubs.delete(f);
 }

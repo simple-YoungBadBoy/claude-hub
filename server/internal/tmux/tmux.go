@@ -33,6 +33,9 @@ type Session struct {
 	Hub      bool     `json:"hub"`               // created from the hub (tmux option @claudehub)
 	Prompt   *Prompt  `json:"prompt,omitempty"`  // open numbered choice while waiting
 	Summary  *Summary `json:"summary,omitempty"` // what the conversation is about
+	BusyAt   int64    `json:"busyAt,omitempty"`  // unix seconds the current turn started (0 if unknown)
+	DoneAt   int64    `json:"doneAt"`            // unix seconds of the last finished turn (0 if never)
+	Unread   bool     `json:"unread"`            // finished since the user last looked at it
 }
 
 // Socket, when set, makes every call use a private tmux server

@@ -12,6 +12,9 @@ export type Session = {
   hooked: boolean;
   prompt?: { question: string; detail?: string[]; options: { key: string; label: string }[] };
   summary?: { title?: string; last?: string };
+  busyAt?: number; // unix seconds the current turn started
+  doneAt: number; // unix seconds of the last finished turn, 0 if never
+  unread: boolean; // finished since the user last looked at it
 };
 
 export type Player = {

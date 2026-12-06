@@ -350,6 +350,92 @@ try {
   await page.waitForSelector(`.session:has-text("${name}") .dot.idle`, { timeout: 10000 });
   assert(screen(name).includes("answered: 3"), "option number reached the session");
 
+  log("总览: a card per session with title, last words and context; a permission prompt is answered on the card");
+  const sessionPath = `/api/sessions/${encodeURIComponent(name)}`;
+  const unreadOnServer = async () => (await api("/api/state")).sessions.find((x) => x.name === name)?.unread;
+  await page.click('nav.tabs button:has-text("总览")');
+  const card = page.locator(`.board-card[data-session="${name}"]`);
+  await card.waitFor({ timeout: 10000 });
+  await card.locator('.board-title:has-text("假任务标题")').waitFor();
+  assert((await card.locator(".board-last").innerText()).includes("做完了：假回复"), "card shows Claude's last words");
+  assert((await card.locator(".ctx-high").count()) === 1, "card shows the context bar");
+  assert(!(await card.locator("textarea").evaluate((el) => el === document.activeElement)), "the card's input isn't focused by itself");
+  // look away from the terminal: no dock beside the board
+  if (await page.locator(".terms.docked").count()) await page.click(".dock-btn");
+  await page.waitForSelector(".terms.docked", { state: "detached" });
+  await api(`${sessionPath}/send`, { text: "hask" });
+  await card.locator('.prompt-q:has-text("Do you want to proceed?")').waitFor({ timeout: 10000 });
+  assert((await card.locator(".prompt-detail").innerText()).includes("touch hello.txt"), "card shows the command");
+  assert((await card.locator(".prompt-opts button").count()) === 3, "three options on the card");
+  assert(String((await api(`${sessionPath}/answer`, { key: "7" })).error).includes("问题已经变了"), "only an offered option is typed");
+  const noHub = await fetch(`${base}${sessionPath}/answer`, { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: '{"key":"1"}' });
+  assert(noHub.status === 403, "answer needs X-Hub");
+  await page.screenshot({ path: join(out, "8-board.png") });
+  await card.locator(".prompt-opts button").first().click();
+  await card.locator(".prompt-card").waitFor({ state: "detached", timeout: 5000 });
+  await until(() => screen(name).includes("answered: 1"), "option picked on the card reached the session");
+  await card.locator(".dot.idle").waitFor({ timeout: 10000 });
+  await api(`${sessionPath}/seen`, {}); // the approval itself may have finished a turn: start from read
+
+  log("总览: a reply typed on a card reaches the session; IME Enter doesn't send; the draft is the input bar's");
+  const reply = card.locator(".board-reply textarea");
+  await reply.click();
+  await page.keyboard.type("board 回复");
+  await reply.evaluate((el) => el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })));
+  await page.keyboard.press("Enter");
+  assert((await reply.inputValue()).startsWith("board 回复"), "Enter during IME composition is the IME's");
+  await reply.evaluate((el) => el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })));
+  await page.waitForTimeout(150);
+  await reply.fill("board 回复");
+  await page.keyboard.press("Enter");
+  await until(() => screen(name).includes("got: board 回复"), "card reply reached the session");
+  assert((await reply.inputValue()) === "", "card input cleared after send");
+  await page.keyboard.type("看板");
+  await page.keyboard.press("Shift+Enter");
+  await page.keyboard.type("草稿");
+  assert((await reply.inputValue()) === "看板\n草稿", "Shift+Enter adds a newline on the card");
+  assert((await page.evaluate((n) => localStorage.getItem("hub.draft." + n), name)) === "看板\n草稿", "card draft kept per session");
+  await page.locator(".board-head").click(); // leave the field without sending
+
+  log("unread: a turn finished unseen shows on the card, in the list and the title; 标为已读 clears it");
+  await api(`${sessionPath}/send`, { text: "hwork" });
+  await card.locator(".dot.working").waitFor({ timeout: 10000 });
+  await card.locator(".board-unread").waitFor({ timeout: 20000 });
+  await page.waitForSelector(`.session:has-text("${name}") .unread-dot`);
+  assert(await unreadOnServer(), "unread on the server");
+  assert((await page.title()).startsWith("(1) 未读"), `window title counts unread sessions: ${await page.title()}`);
+  await page.screenshot({ path: join(out, "8-board-unread.png") });
+  await card.locator(".board-read").click();
+  await card.locator(".board-unread").waitFor({ state: "detached", timeout: 5000 });
+  await page.waitForSelector(`.session:has-text("${name}") .unread-dot`, { state: "detached" });
+  assert(!(await unreadOnServer()), "marked read on the server");
+  assert((await page.title()) === "Claude Hub", "title back to normal");
+
+  log("unread: opening the session from its card reads it; the card's draft is in the input bar");
+  await api(`${sessionPath}/send`, { text: "hwork" });
+  await card.locator(".dot.working").waitFor({ timeout: 10000 });
+  await card.locator(".board-unread").waitFor({ timeout: 20000 });
+  await page.keyboard.press(isMac ? "Meta+k" : "Control+Shift+K");
+  await page.waitForSelector(`.pal-item.on:has-text("${name}") .pal-sub:has-text("未读")`); // unread first in ⌘K
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(".pal", { state: "detached" });
+  await card.locator(".board-card-head").click();
+  await page.waitForSelector('nav.tabs button.on:has-text("对话")');
+  await page.waitForSelector(`.session:has-text("${name}") .unread-dot`, { state: "detached", timeout: 5000 });
+  await until(async () => !(await unreadOnServer()), "read on the server after opening");
+  assert((await page.locator(".composer textarea").inputValue()) === "看板\n草稿", "draft typed on the card is in the input bar");
+  await page.locator(".composer textarea").fill("");
+  await page.waitForTimeout(100);
+  assert((await page.evaluate((n) => localStorage.getItem("hub.draft." + n), name)) === null, "emptied draft forgotten");
+  // the dock back on, as the game steps expect
+  await page.click('nav.tabs button:has-text("总览")');
+  await page.click(".dock-btn");
+  await page.waitForSelector(".terms.docked");
+  await page.waitForSelector(`.board-card[data-session="${name}"]`);
+  await page.screenshot({ path: join(out, "8-board-dock.png") });
+  await page.click('nav.tabs button:has-text("对话")');
+  await page.click(".term-box");
+
   log("📖 查看 → 对话: the transcript as chat, Markdown rendered, tools collapsed");
   const rec = (o) => JSON.stringify(o) + "\n";
   appendFileSync(
@@ -659,6 +745,9 @@ try {
   await page.screenshot({ path: join(out, "6-light.png") });
   await page.click('nav.tabs button:has-text("德州")');
   await page.screenshot({ path: join(out, "6-light-poker.png") });
+  await page.click('nav.tabs button:has-text("总览")');
+  await page.waitForSelector(".board-card");
+  await page.screenshot({ path: join(out, "6-light-board.png") });
   await page.click(".theme-btn");
   assert((await page.evaluate(() => document.documentElement.dataset.theme)) === "dark", "back to dark");
 
@@ -777,6 +866,12 @@ try {
     await m.waitForSelector(".usage-card.big");
     await m.waitForSelector(".live-strip .live-item");
     await m.screenshot({ path: join(out, "5-phone-usage.png") });
+    await m.tap('nav.tabs button:has-text("总览")');
+    await m.waitForSelector('.board-card:has-text("renamed") .board-reply textarea');
+    const bw = await m.evaluate(() => [document.documentElement.scrollWidth, innerWidth]);
+    assert(bw[0] <= bw[1], `overview fits the phone width (${bw})`);
+    assert(!(await m.locator(".live-strip").count()), "no live strip above the overview");
+    await m.screenshot({ path: join(out, "5-phone-board.png") });
     await phone.close();
   }
 
@@ -808,6 +903,12 @@ try {
       return true; // no sessions left → tmux server gone
     }
   }, "session killed");
+
+  log("总览 with no Claude session: a line and a 新对话 button");
+  await page.click('nav.tabs button:has-text("总览")');
+  await page.waitForSelector('.board-empty button:has-text("新对话")', { timeout: 10000 });
+  await page.click('.board-empty button:has-text("新对话")');
+  await page.waitForSelector(".modal");
 
   assert(pageErrors.length === 0, `no page errors: ${pageErrors.join("; ")}`);
   writeFileSync(join(out, "result.txt"), "PASS\n");

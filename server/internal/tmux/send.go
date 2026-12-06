@@ -1,6 +1,7 @@
 package tmux
 
 import (
+	"errors"
 	"strings"
 	"time"
 	"unicode"
@@ -34,6 +35,21 @@ func Send(name, text string) error {
 	time.Sleep(30 * time.Millisecond) // let Claude Code finish its paste handling
 	_, err := run("send-keys", "-t", "="+name+":", "Enter")
 	return err
+}
+
+// Answer picks an option of an open choice by typing its number, as a key
+// press in the terminal would; only a key of that choice is accepted.
+func Answer(name string, p *Prompt, key string) error {
+	if p == nil {
+		return errors.New("没有待回答的问题")
+	}
+	for _, o := range p.Options {
+		if o.Key == key {
+			_, err := run("send-keys", "-t", "="+name+":", "-l", "--", key)
+			return err
+		}
+	}
+	return errors.New("问题已经变了，请再看一眼")
 }
 
 // landed reports whether the end of text is visible near the bottom of the

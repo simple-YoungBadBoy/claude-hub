@@ -1,0 +1,49 @@
+// Small pieces shared by the session list and the overview page.
+import type { Session } from "../types";
+
+export const statusText: Record<string, string> = { working: "工作中", waiting: "等你确认", idle: "空闲", error: "出错", "": "" };
+
+export function fmtK(n: number) {
+  return n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : `${Math.round(n / 1000)}k`;
+}
+
+export function ContextBar({ c }: { c: NonNullable<Session["context"]> }) {
+  const level = c.pct >= 85 ? "high" : c.pct >= 70 ? "mid" : "low";
+  return (
+    <div className={`ctx ctx-${level}`} title={`上下文 ${fmtK(c.tokens)} / ${fmtK(c.limit)}${c.pct >= 85 ? "，建议 /compact" : ""}`}>
+      <div className="ctx-fill" style={{ width: `${Math.max(2, c.pct)}%` }} />
+      <span>{Math.round(c.pct)}%</span>
+    </div>
+  );
+}
+
+export function shortPath(p: string) {
+  const parts = p.split("/").filter(Boolean);
+  return parts.length > 2 ? "…/" + parts.slice(-2).join("/") : p;
+}
+
+/** How long since a unix time, short: "3分", "2时", "5天". */
+export function age(since: number) {
+  const m = Math.max(0, Math.floor((Date.now() / 1000 - since) / 60));
+  return m < 60 ? `${m}分` : m < 24 * 60 ? `${Math.floor(m / 60)}时` : `${Math.floor(m / 1440)}天`;
+}
+
+export function base(p: string) {
+  return p.split("/").filter(Boolean).pop() || p || "/";
+}
+
+/**
+ * Empties a text field through the editing pipeline, not `value = ""`: a
+ * script write is invisible to iOS third-party keyboards (Sogou), which then
+ * keep the sent text as context and delete the wrong characters next time.
+ */
+export function clearField(box: HTMLTextAreaElement) {
+  box.focus();
+  box.select();
+  try {
+    document.execCommand("delete");
+  } catch {
+    /* unsupported */
+  }
+  if (box.value) box.value = "";
+}

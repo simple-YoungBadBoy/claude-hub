@@ -20,6 +20,7 @@ type Monitor struct {
 	status map[string]string
 	grace  map[string]int // consecutive non-working polls while still reported as working
 	guess  map[string]*guessed
+	turns  map[string]*turn // per session name, in memory only
 
 	// Hooks, when set, refines status with Claude Code hook events.
 	Hooks *HookTracker
@@ -32,6 +33,14 @@ type Monitor struct {
 	OnTick func(working int)
 }
 
+// turn is when a session's current turn started, when its last one ended,
+// and whether the user has looked at it since. Kept in memory only: a
+// restart forgets it.
+type turn struct {
+	busyAt, doneAt int64
+	unread         bool
+}
+
 // guessed is the summary of a session without hooks, from the newest
 // transcript in its project directory (looked up every ~10s).
 type guessed struct {
@@ -41,7 +50,7 @@ type guessed struct {
 }
 
 func NewMonitor() *Monitor {
-	return &Monitor{kick: make(chan struct{}, 1), status: map[string]string{}, grace: map[string]int{}, guess: map[string]*guessed{}}
+	return &Monitor{kick: make(chan struct{}, 1), status: map[string]string{}, grace: map[string]int{}, guess: map[string]*guessed{}, turns: map[string]*turn{}}
 }
 
 // guessSummary is called with m.pollMu held.
@@ -171,6 +180,8 @@ func (m *Monitor) poll() {
 		} else if s.Status == "waiting" {
 			s.Prompt = ParsePrompt(scr)
 		}
+		m.track(s.Name, prev, ok, s.Status, time.Now())
+		m.stamp(s)
 		if ok && prev != s.Status {
 			trs = append(trs, tr{s.Name, prev, s.Status})
 		}
@@ -181,6 +192,7 @@ func (m *Monitor) poll() {
 			delete(m.status, n)
 			delete(m.grace, n)
 			delete(m.guess, n)
+			delete(m.turns, n)
 		}
 	}
 	if m.Hooks != nil {
@@ -201,6 +213,89 @@ func (m *Monitor) poll() {
 			m.OnTransition(t.name, t.from, t.to)
 		}
 	}
+}
+
+// track records a status change of a claude session (known=false: first
+// seen, its history is unknown). A turn starts when the session starts
+// working (not when it resumes after a question); it finishes, unread, when
+// it goes from working to idle or stops with an error. Called with pollMu held.
+func (m *Monitor) track(name, from string, known bool, to string, now time.Time) {
+	t := m.turns[name]
+	if t == nil {
+		t = &turn{}
+		m.turns[name] = t
+	}
+	if !known || from == to {
+		return
+	}
+	switch {
+	case to == "working" && from != "waiting":
+		t.busyAt = now.Unix()
+	case to == "idle" && from == "working", to == "error":
+		t.doneAt, t.unread = now.Unix(), true
+	}
+}
+
+// stamp copies the turn state onto a session. Called with pollMu held.
+func (m *Monitor) stamp(s *Session) {
+	if t := m.turns[s.Name]; t != nil {
+		s.BusyAt, s.DoneAt, s.Unread = t.busyAt, t.doneAt, t.unread
+	}
+}
+
+// Seen marks a session as read (its terminal is in front of the user) and
+// publishes the list at once. Unknown or already read sessions: no-op.
+func (m *Monitor) Seen(name string) {
+	m.pollMu.Lock()
+	defer m.pollMu.Unlock()
+	t := m.turns[name]
+	if t == nil || !t.unread {
+		return
+	}
+	t.unread = false
+	m.mu.Lock()
+	// a fresh slice: the previous one may still be in use by a broadcast
+	list := make([]Session, len(m.sessions))
+	copy(list, m.sessions)
+	for i := range list {
+		if list[i].Name == name {
+			list[i].Unread = false
+		}
+	}
+	m.sessions = list
+	m.mu.Unlock()
+	if m.OnList != nil {
+		m.OnList(list)
+	}
+}
+
+// Renamed carries a session's state over to its new name.
+func (m *Monitor) Renamed(old, name string) {
+	m.pollMu.Lock()
+	defer m.pollMu.Unlock()
+	if old == name {
+		return
+	}
+	if v, ok := m.status[old]; ok {
+		m.status[name] = v
+		delete(m.status, old)
+	}
+	if t, ok := m.turns[old]; ok {
+		m.turns[name] = t
+		delete(m.turns, old)
+	}
+}
+
+// Prompt is the open choice of a session, if it is waiting on one.
+func (m *Monitor) Prompt(name string) *Prompt {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, s := range m.sessions {
+		if s.Name == name && s.Status == "waiting" {
+			return s.Prompt
+		}
+	}
+	return nil
 }
 
 // Locate returns a session's working directory and transcript path (from

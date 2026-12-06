@@ -8,7 +8,9 @@ import type { Session } from "../types";
 import { getTheme, onTheme, type Theme } from "../theme";
 import { pathLinks } from "../termLinks";
 import { liveSocket, type LiveSocket } from "../livesock";
-import { getFontSize, loadDraft, onFontSize, saveDraft } from "../prefs";
+import { getFontSize, loadDraft, onDraft, onFontSize, saveDraft } from "../prefs";
+import PromptCard from "./PromptCard";
+import { clearField } from "./SessionBits";
 import { shrinkImage } from "../shrink";
 import type { InspectTab } from "./Inspector";
 
@@ -230,14 +232,7 @@ export default function Terminal({ session, info, visible, docked, onToast, onPa
   const cmds = useRef<{ at: number; list: { name: string; desc?: string }[] } | null>(null);
   const compEnd = useRef(0);
   const sendQ = useRef<Promise<unknown>>(Promise.resolve());
-  const [answered, setAnswered] = useState("");
   const prompt = info?.status === "waiting" ? info.prompt : undefined;
-  const promptKey = prompt ? JSON.stringify(prompt) : "";
-  // once the prompt is gone, forget the answer: the very same question asked
-  // again later must show its card again
-  useEffect(() => {
-    if (!promptKey) setAnswered("");
-  }, [promptKey]);
   const fileInput = useRef<HTMLInputElement>(null);
   // bring back what was typed but not sent (switching sessions, a reload, a crash)
   useEffect(() => {
@@ -249,6 +244,19 @@ export default function Terminal({ session, info, visible, docked, onToast, onPa
     fitDraft(box);
     setHasDraft(text.trim() !== "");
   }, [compose, session]); // eslint-disable-line react-hooks/exhaustive-deps
+  // the same draft typed elsewhere (the overview card): show it here too,
+  // unless this field is being typed in
+  useEffect(
+    () =>
+      onDraft((name, text, from) => {
+        const box = draftRef.current;
+        if (name !== session || from === draftRef || !box || document.activeElement === box || box.value === text) return;
+        box.value = text;
+        fitDraft(box);
+        setHasDraft(text.trim() !== "");
+      }),
+    [session], // eslint-disable-line react-hooks/exhaustive-deps
+  );
 
   const toastRef = useRef(onToast);
   toastRef.current = onToast;
@@ -478,8 +486,8 @@ export default function Terminal({ session, info, visible, docked, onToast, onPa
     const text = (box?.value ?? "").replace(/\s+$/, "");
     if (!box || !text) return;
     saveHist(text);
-    saveDraft(session, "");
-    clearDraft(box);
+    saveDraft(session, "", draftRef);
+    clearField(box);
     fitDraft(box);
     setHasDraft(false);
     setHist(null);
@@ -637,22 +645,9 @@ export default function Terminal({ session, info, visible, docked, onToast, onPa
       /* unsupported */
     }
     if (!ok || box.value !== text) box.value = text;
-    saveDraft(session, box.value);
+    saveDraft(session, box.value, draftRef);
     fitDraft(box);
     setHasDraft(text.trim() !== "");
-  };
-  // Clear through the editing pipeline, not `value = ""`: a script write is
-  // invisible to iOS third-party keyboards (Sogou), which then keep the sent
-  // text as context and delete the wrong characters on the next edit.
-  const clearDraft = (box: HTMLTextAreaElement) => {
-    box.focus();
-    box.select();
-    try {
-      document.execCommand("delete");
-    } catch {
-      /* unsupported */
-    }
-    if (box.value) box.value = "";
   };
 
   const sendFiles = async (files: File[]) => {
@@ -766,27 +761,7 @@ export default function Terminal({ session, info, visible, docked, onToast, onPa
           </Suspense>
         )}
       </div>
-      {prompt && answered !== promptKey && (
-        <div className="prompt-card">
-          <div className="prompt-q">{prompt.question}</div>
-          {prompt.detail && prompt.detail.length > 0 && <pre className="prompt-detail">{prompt.detail.join("\n")}</pre>}
-          <div className="prompt-opts">
-            {prompt.options.map((o) => (
-              <button
-                key={o.key}
-                className={o.key === "1" ? "primary" : ""}
-                onPointerDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  sendInput(o.key);
-                  setAnswered(promptKey);
-                }}
-              >
-                <b>{o.key}</b> {o.label}
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
+      <PromptCard prompt={prompt} onAnswer={sendInput} />
       <div className="keybar">
         {KEYS.map(([label, seq, title]) => (
           <button
@@ -862,7 +837,7 @@ export default function Terminal({ session, info, visible, docked, onToast, onPa
             title={coarse ? undefined : "回车发送，Shift+回车换行 · 输入框空着时 ↑↓ Tab 回车直接给终端 · Esc 打断 Claude · ⌘1–9 切换会话"}
             onInput={(e) => {
               setHasDraft(e.currentTarget.value.trim() !== "");
-              saveDraft(session, e.currentTarget.value); // cheap: a few KB at most
+              saveDraft(session, e.currentTarget.value, draftRef); // cheap: a few KB at most
               fitDraft(e.currentTarget);
               if (!composing.current) updateSugg(e.currentTarget);
             }}

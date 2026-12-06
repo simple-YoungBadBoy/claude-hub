@@ -432,6 +432,9 @@ func (s *server) routes(mux *http.ServeMux) {
 			return nil, err
 		}
 		n, err := tmux.Rename(r.PathValue("name"), body.Name)
+		if err == nil {
+			s.mon.Renamed(r.PathValue("name"), n)
+		}
 		s.mon.Poke()
 		return map[string]string{"name": n}, err
 	}))
@@ -451,6 +454,23 @@ func (s *server) routes(mux *http.ServeMux) {
 			return nil, errors.New("会话不存在")
 		}
 		return nil, tmux.Send(r.PathValue("name"), body.Text)
+	}))
+	mux.HandleFunc("POST /api/sessions/{name}/answer", s.api(func(r *http.Request) (any, error) {
+		var body struct{ Key string }
+		if err := decode(r, &body); err != nil {
+			return nil, err
+		}
+		name := r.PathValue("name")
+		err := tmux.Answer(name, s.mon.Prompt(name), body.Key)
+		if err == nil {
+			s.mon.Nudge()
+		}
+		return nil, err
+	}))
+	// the user has looked at the session: it is no longer unread
+	mux.HandleFunc("POST /api/sessions/{name}/seen", s.api(func(r *http.Request) (any, error) {
+		s.mon.Seen(r.PathValue("name"))
+		return nil, nil
 	}))
 	mux.HandleFunc("POST /api/upload/{name}", s.api(s.upload))
 	// read-only views of a session's working directory and conversation

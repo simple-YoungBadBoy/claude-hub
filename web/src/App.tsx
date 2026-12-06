@@ -17,19 +17,21 @@ import { loadPref, savePref, stepFontSize } from "./prefs";
 const loadPoker = () => import("./components/Poker");
 const loadMahjong = () => import("./components/Mahjong");
 const loadUsage = () => import("./components/Usage");
+const loadBoard = () => import("./components/Board");
 const Poker = lazy(loadPoker);
 const Mahjong = lazy(loadMahjong);
 const Usage = lazy(loadUsage);
+const Board = lazy(loadBoard);
 
 // The last state seen, shown at once on the next launch while connecting.
 const STATE_KEY = "hub.state";
 const RECENT_KEY = "hub.recent";
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
 const MOD = isMac ? "⌘" : "Ctrl+";
-const TAB_NAMES: Record<Tab, string> = { chat: "对话", poker: "德州", mahjong: "麻将", pet: "宠物", usage: "用量" };
+const TAB_NAMES: Record<Tab, string> = { board: "总览", chat: "对话", poker: "德州", mahjong: "麻将", pet: "宠物", usage: "用量" };
 const statusWord: Record<string, string> = { working: "工作中", waiting: "等你确认", idle: "空闲", error: "出错" };
 
-type Tab = "chat" | "poker" | "mahjong" | "pet" | "usage";
+type Tab = "board" | "chat" | "poker" | "mahjong" | "pet" | "usage";
 type Toast = { id: number; msg: string; err?: boolean };
 
 const load = <T,>(k: string, d: T): T => {
@@ -116,6 +118,7 @@ export default function App() {
       void loadPoker().catch(() => {});
       void loadMahjong().catch(() => {});
       void loadUsage().catch(() => {});
+      void loadBoard().catch(() => {});
     }, 4000);
     return () => clearTimeout(t);
   }, [auth]);
@@ -227,6 +230,34 @@ export default function App() {
     setOpened((o) => (o.includes(dockName) ? o : [...o.slice(-7), dockName]));
   }, [dockWanted, dockName]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Unread ends when the session's terminal is in front of the user: shown in
+  // 对话 or docked, with the page visible and focused (a window left open
+  // behind another app is not being read). Asked only while it is unread, and
+  // again when a turn finishes while you are looking at it.
+  const [pageVisible, setPageVisible] = useState(() => document.visibilityState === "visible" && document.hasFocus());
+  useEffect(() => {
+    const on = () => setPageVisible(document.visibilityState === "visible" && document.hasFocus());
+    document.addEventListener("visibilitychange", on);
+    window.addEventListener("focus", on);
+    window.addEventListener("blur", on);
+    return () => {
+      document.removeEventListener("visibilitychange", on);
+      window.removeEventListener("focus", on);
+      window.removeEventListener("blur", on);
+    };
+  }, []);
+  const shownName = active && opened.includes(active) && (tab === "chat" || dockWanted) ? active : null;
+  const shownUnread = !!shownName && !!st?.sessions.some((s) => s.name === shownName && s.unread);
+  const seenAsked = useRef(new Set<string>());
+  useEffect(() => {
+    if (!shownName || !shownUnread || !pageVisible || seenAsked.current.has(shownName)) return;
+    const n = shownName;
+    seenAsked.current.add(n);
+    api(`/api/sessions/${encodeURIComponent(n)}/seen`, {})
+      .catch(() => {})
+      .finally(() => seenAsked.current.delete(n));
+  }, [shownName, shownUnread, pageVisible]);
+
   const open = (name: string) => {
     fresh.current = { name, at: Date.now() };
     setRecent((r) => [name, ...r.filter((x) => x !== name)].slice(0, 30));
@@ -286,17 +317,20 @@ export default function App() {
 
   // the window title says when a session needs you (seen in the Dock, tabs)
   const waitingNames = st ? st.sessions.filter((s) => s.claude && s.status === "waiting").map((s) => s.name) : [];
+  const unreadNames = st ? st.sessions.filter((s) => s.claude && s.unread).map((s) => s.name) : [];
   useEffect(() => {
-    document.title = waitingNames.length ? `(${waitingNames.length}) 等你确认 · Claude Hub` : "Claude Hub";
-  }, [waitingNames.join("\n")]);
+    const w = waitingNames.length;
+    const u = unreadNames.length;
+    document.title = w ? `(${w}) 等你确认${u ? ` · ${u} 未读` : ""} · Claude Hub` : u ? `(${u}) 未读 · Claude Hub` : "Claude Hub";
+  }, [waitingNames.join("\n"), unreadNames.join("\n")]);
 
   const paletteItems = useMemo<PaletteItem[]>(() => {
     if (!st || !pal) return [];
     const items: PaletteItem[] = [];
     const ordered = groupSessions(st.sessions).flatMap((g) => g.list);
     const keyOf = new Map(ordered.map((s, i) => [s.name, i + 1]));
-    // the ones that need you first, then most recently used
-    const urgent = (s: Session) => (s.status === "waiting" || s.status === "error" ? 0 : 1);
+    // the ones that need you first, then the unread ones, then most recently used
+    const urgent = (s: Session) => (s.status === "waiting" || s.status === "error" ? 0 : s.claude && s.unread ? 1 : 2);
     const rec = (n: string) => {
       const i = recent.indexOf(n);
       return i < 0 ? 999 : i;
@@ -308,9 +342,9 @@ export default function App() {
       items.push({
         id: "s:" + s.name,
         group: "会话",
-        icon: !s.claude ? "▫️" : s.status === "waiting" ? "❓" : s.status === "error" ? "❌" : s.status === "working" ? "⚙️" : "💬",
+        icon: !s.claude ? "▫️" : s.status === "waiting" ? "❓" : s.status === "error" ? "❌" : s.status === "working" ? "⚙️" : s.unread ? "🔵" : "💬",
         label: s.name,
-        sub: [s.claude ? statusWord[s.status] : s.command, s.summary?.title, "📁 " + dir].filter(Boolean).join(" · "),
+        sub: [s.claude ? statusWord[s.status] : s.command, s.claude && s.unread ? "未读" : "", s.summary?.title, "📁 " + dir].filter(Boolean).join(" · "),
         hint: k && k <= 9 ? `${MOD}${k}` : undefined,
         run: () => open(s.name),
       });
@@ -319,7 +353,7 @@ export default function App() {
     for (const d of st.dirs.slice(0, 12)) {
       items.push({ id: "new:" + d, group: "新建", icon: "📁", label: `在 ${d.split("/").filter(Boolean).pop() || d} 里新开对话`, sub: d, run: () => setNewOpen({ dir: d }) });
     }
-    (Object.keys(TAB_NAMES) as Tab[]).forEach((t) => items.push({ id: "tab:" + t, group: "页面", icon: { chat: "💬", poker: "🃏", mahjong: "🀄", pet: "🐾", usage: "📊" }[t], label: `打开${t === "pet" ? st.pet.name : TAB_NAMES[t]}`, run: () => setTab(t) }));
+    (Object.keys(TAB_NAMES) as Tab[]).forEach((t) => items.push({ id: "tab:" + t, group: "页面", icon: { board: "🗂️", chat: "💬", poker: "🃏", mahjong: "🀄", pet: "🐾", usage: "📊" }[t], label: `打开${t === "pet" ? st.pet.name : TAB_NAMES[t]}`, run: () => setTab(t) }));
     items.push(
       { id: "theme", group: "设置", icon: theme === "light" ? "🌙" : "☀️", label: theme === "light" ? "换成深色" : "换成浅色（纸张）", run: toggleTheme },
       { id: "side", group: "设置", icon: "◧", label: sideHidden ? "显示会话列表" : "收起会话列表", sub: "终端更宽", hint: isMac ? "⌘B" : "Ctrl+Shift+B", run: () => setSideHidden((h) => !h) },
@@ -341,6 +375,7 @@ export default function App() {
   const counts = {
     working: st.sessions.filter((s) => s.status === "working").length,
     waiting: st.sessions.filter((s) => s.status === "waiting").length,
+    unread: unreadNames.length,
   };
 
   return (
@@ -416,6 +451,11 @@ export default function App() {
             <span className="tl">会话</span>
             {counts.waiting > 0 && <span className="badge waiting">{counts.waiting}</span>}
           </button>
+          <button className={tab === "board" ? "on" : ""} onClick={() => setTab("board")}>
+            <i>🗂️</i>
+            <span className="tl">总览</span>
+            {counts.unread > 0 && <span className="badge unread">{counts.unread}</span>}
+          </button>
           <button className={tab === "chat" ? "on" : ""} onClick={() => setTab("chat")}>
             <i>💬</i>
             <span className="tl">对话</span>
@@ -453,7 +493,7 @@ export default function App() {
             🪙 {st.poker.stats.chips.toLocaleString()}
           </span>
         </nav>
-        {tab !== "chat" && !docked && <LiveStrip sessions={st.sessions} onOpen={open} />}
+        {tab !== "chat" && tab !== "board" && !docked && <LiveStrip sessions={st.sessions} onOpen={open} />}
 
         <div className={`content ${docked ? "with-dock" : ""}`}>
           <div className={`terms ${docked ? "docked" : ""}`} style={{ display: tab === "chat" || docked ? "flex" : "none" }}>
@@ -480,6 +520,7 @@ export default function App() {
             )}
           </div>
           <Suspense fallback={<div className="splash page-loading">加载中…</div>}>
+            {tab === "board" && <Board sessions={st.sessions} onOpen={open} onNew={() => setNewOpen({})} onToast={toast} />}
             {tab === "usage" && <Usage onToast={toast} />}
             {tab === "poker" && <Poker v={st.poker} onToast={toast} />}
             {tab === "mahjong" && <Mahjong v={st.mahjong} onToast={toast} />}

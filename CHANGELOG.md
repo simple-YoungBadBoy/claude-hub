@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- New 🗂️ 总览 page: every Claude session as a card with its status, title, last words and context. Answer a permission prompt or a question right on the card, or send a line, without opening the terminal (what you type there is the same draft as the terminal's input bar). A session that finished while you weren't looking is marked 未读 on its card, in the session list, in ⌘K and in the window title, on every device; opening it or 标为已读 clears it.
+
 ## v0.1.0 — 2026-12-05
 
 - Faster and steadier as a remote client. The app opens instantly with the last session list while it connects (a bar says when the server can't be reached, with 立即重连). After the laptop wakes, the Wi-Fi changes or the window comes back to the front, terminals and the session list reconnect at once instead of waiting out a backoff, and a link that silently died is noticed within seconds (the terminal bar shows the round-trip time). The web bundle and bigger answers are gzipped and terminal output is compressed (the first load is about a third of the bytes); games, usage and the inspector load on first use.

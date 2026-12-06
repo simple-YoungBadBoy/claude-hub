@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { HubState, Session } from "../types";
 import PushToggle from "./PushToggle";
+import { age, base, ContextBar, shortPath, statusText } from "./SessionBits";
 
 type Props = {
   sessions: Session[];
@@ -13,27 +14,6 @@ type Props = {
   onToast: (msg: string, err?: boolean) => void;
 };
 
-const statusText: Record<string, string> = { working: "工作中", waiting: "等你确认", idle: "空闲", error: "出错", "": "" };
-
-function fmtK(n: number) {
-  return n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : `${Math.round(n / 1000)}k`;
-}
-
-function ContextBar({ c }: { c: NonNullable<Session["context"]> }) {
-  const level = c.pct >= 85 ? "high" : c.pct >= 70 ? "mid" : "low";
-  return (
-    <div className={`ctx ctx-${level}`} title={`上下文 ${fmtK(c.tokens)} / ${fmtK(c.limit)}${c.pct >= 85 ? "，建议 /compact" : ""}`}>
-      <div className="ctx-fill" style={{ width: `${Math.max(2, c.pct)}%` }} />
-      <span>{Math.round(c.pct)}%</span>
-    </div>
-  );
-}
-
-function shortPath(p: string) {
-  const parts = p.split("/").filter(Boolean);
-  return parts.length > 2 ? "…/" + parts.slice(-2).join("/") : p;
-}
-
 const rank: Record<string, number> = { waiting: 0, error: 1, working: 2, idle: 3, "": 4 };
 
 /** Claude sessions grouped by project directory, the ones that need you first. */
@@ -43,15 +23,6 @@ export function groupSessions(sessions: Session[]) {
   const order = (a: Session, b: Session) => rank[a.status] - rank[b.status] || b.created - a.created;
   const groups = [...by.entries()].map(([dir, list]) => ({ dir, list: list.sort(order) }));
   return groups.sort((a, b) => order(a.list[0], b.list[0]));
-}
-
-function age(created: number) {
-  const m = Math.max(0, Math.floor((Date.now() / 1000 - created) / 60));
-  return m < 60 ? `${m}分` : m < 24 * 60 ? `${Math.floor(m / 60)}时` : `${Math.floor(m / 1440)}天`;
-}
-
-function base(p: string) {
-  return p.split("/").filter(Boolean).pop() || p || "/";
 }
 
 export default function Sidebar(p: Props) {
@@ -93,6 +64,7 @@ export default function Sidebar(p: Props) {
         ) : (
           <div className="session-name" onDoubleClick={() => setEditing(s.name)}>
             {s.name}
+            {s.claude && s.unread && <span className="unread-dot" title="做完了，你还没看" />}
           </div>
         )}
         {s.claude && s.summary?.title && <div className="session-title">{s.summary.title}</div>}
