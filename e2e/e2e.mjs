@@ -1155,6 +1155,112 @@ try {
     await phone.close();
   }
 
+  log("预览: a session's dev server is listed, opened through its own port with a ticket; the hub's cookie never reaches it");
+  {
+    const devLog = join(data, "devserver.log");
+    const pv = await api("/api/sessions", { name: "preview", dir: data });
+    const pname = pv.name;
+    await until(() => screen(pname).includes("fake claude ready"), "preview session started");
+    tmux("send-keys", "-t", `=${pname}:`, "serve", "Enter");
+    const devPort = Number(await until(() => screen(pname).match(/dev server on 127\.0\.0\.1:(\d+)/)?.[1], "dev server started"));
+    await page.click('nav.tabs button:has-text("对话")');
+    await page.click(`.session >> text=${pname}`);
+    await page.waitForSelector(`.term-wrap:visible .term-title:has-text("${pname}")`);
+    await page.click(".term-wrap:visible .preview-toggle");
+    const panel = page.locator(".term-wrap:visible .preview-panel");
+    await panel.locator(`.pv-found:has-text(":${devPort}")`).waitFor();
+    assert((await panel.textContent()).includes("100.64.0.0/10,*.ts.net"), "the panel explains the proxy bypass");
+    await page.screenshot({ path: join(out, "11-preview-panel.png") });
+    await panel.locator(`.pv-found:has-text(":${devPort}")`).click();
+    await panel.locator(`.pv-row[data-port="${devPort}"]`).waitFor();
+    const [info] = (await api("/api/previews")).filter((x) => x.target === devPort);
+    assert(info && info.session === pname && info.origin.startsWith("http://127.0.0.1:") && info.port !== devPort, `preview on loopback, a port of its own: ${JSON.stringify(info)}`);
+    await page.screenshot({ path: join(out, "11-preview-open.png") });
+
+    // straight to the port: no ticket, no entry; the hub's token is no key either
+    assert((await fetch(info.origin + "/")).status === 401, "no ticket → 401");
+    assert((await fetch(info.origin + "/", { headers: { Cookie: `claudehub=${token}` } })).status === 401, "hub cookie → 401");
+    assert((await fetch(info.origin + "/", { headers: { Authorization: `Bearer ${token}` } })).status === 401, "hub bearer → 401");
+    assert((await fetch(info.origin + "/", { headers: { Origin: "http://evil.example" } })).status === 403, "another site → 403");
+    assert(!existsSync(devLog), "nothing reached the dev server yet");
+
+    // 打开: a new tab, through the ticket, onto the dev server's page
+    const [tab] = await Promise.all([page.context().waitForEvent("page"), panel.locator(`.pv-row[data-port="${devPort}"] .pv-open`).click()]);
+    await tab.waitForSelector("h1:has-text('预览成功')");
+    assert(tab.url() === info.origin + "/", `landed on the preview's root: ${tab.url()}`);
+    assert((await tab.evaluate(() => window.opener)) === null, "the preview can't reach back into the hub's window");
+    await tab.evaluate(() => (document.cookie = "app=1; path=/"));
+    await tab.reload();
+    await tab.waitForSelector("h1:has-text('预览成功')");
+    const seen = readFileSync(devLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert(seen.length >= 2 && seen.every((r) => !r.cookie.includes("claudehub") && !r.cookie.includes("hub_preview_") && !r.cookie.includes(token)), `the dev server never saw the hub's or the preview's cookie: ${JSON.stringify(seen)}`);
+    assert(seen.at(-1).cookie === "app=1" && seen.at(-1).host === `127.0.0.1:${devPort}`, `the page's own cookie passes, Host is the upstream's: ${JSON.stringify(seen.at(-1))}`);
+    // the hub's API can't be used from the preview's page
+    const fromPreview = await tab.evaluate(async (b) => {
+      const w = await fetch(b + "/api/sessions/x/seen", { method: "POST", credentials: "include", body: "{}" }).then((r) => r.status, () => "blocked");
+      const h = await fetch(b + "/api/sessions/x/seen", { method: "POST", credentials: "include", headers: { "X-Hub": "1" }, body: "{}" }).then((r) => r.status, () => "blocked");
+      const r = await fetch(b + "/api/state", { credentials: "include" }).then((r) => r.text(), () => "blocked");
+      return { w, h, r };
+    }, base);
+    assert(fromPreview.w === "blocked" || fromPreview.w === 403, `write without X-Hub refused: ${fromPreview.w}`);
+    assert(fromPreview.h === "blocked", `X-Hub needs a preflight the hub never grants: ${fromPreview.h}`);
+    assert(fromPreview.r === "blocked", "the hub's answers are not readable from the preview");
+    await tab.close();
+
+    // 总览: the card shows the preview
+    await page.click('nav.tabs button:has-text("总览")');
+    await page.locator(`.board-card[data-session="${pname}"] .board-preview:has-text(":${devPort}")`).waitFor();
+
+    log("预览 on a phone: panel and card fit 390px");
+    const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+    await phone.addCookies([{ name: "claudehub", value: token, url: base }]);
+    const m = await phone.newPage();
+    m.on("pageerror", (e) => pageErrors.push("phone: " + String(e)));
+    await m.goto(base);
+    await m.tap('nav.tabs button:has-text("总览")');
+    await m.locator(`.board-card[data-session="${pname}"] .board-preview`).waitFor();
+    await m.locator(`.board-card[data-session="${pname}"]`).scrollIntoViewIfNeeded();
+    let pw = await m.evaluate(() => [document.documentElement.scrollWidth, innerWidth]);
+    assert(pw[0] <= pw[1], `card fits the phone (${pw})`);
+    await m.screenshot({ path: join(out, "11-phone-preview-card.png") });
+    await m.tap(".menu-btn");
+    await m.waitForSelector(".sidebar.open");
+    await m.tap(`.session:has-text("${pname}")`);
+    await m.waitForSelector(".sidebar.open", { state: "detached" });
+    await m.tap(".term-wrap:visible .preview-toggle");
+    await m.locator(`.preview-panel .pv-row[data-port="${devPort}"]`).waitFor();
+    pw = await m.evaluate(() => [document.documentElement.scrollWidth, innerWidth]);
+    const pb = await m.locator(".preview-panel").boundingBox();
+    assert(pw[0] <= pw[1] && pb.x >= 0 && pb.x + pb.width <= 390, `panel fits the phone (${pw}, ${JSON.stringify(pb)})`);
+    await m.screenshot({ path: join(out, "11-phone-preview-panel.png") });
+    await phone.close();
+
+    log("预览: 关闭 stops the port; closing the session closes its preview and its dev server");
+    await page.click('nav.tabs button:has-text("对话")');
+    await page.click(".term-wrap:visible .preview-toggle"); // a click elsewhere had folded it
+    await panel.waitFor();
+    await panel.locator(`.pv-row[data-port="${devPort}"] .pv-close`).click();
+    await panel.locator(`.pv-row[data-port="${devPort}"]`).waitFor({ state: "detached" });
+    const refused = async (origin) => {
+      try {
+        await fetch(origin + "/");
+        return false;
+      } catch {
+        return true;
+      }
+    };
+    await until(() => refused(info.origin), "closed preview refuses connections");
+    const again = await api("/api/previews", { session: pname, port: devPort });
+    assert(again.target === devPort && (await fetch(again.origin + "/")).status === 401, `reopened: ${JSON.stringify(again)}`);
+    const own = await api("/api/previews", { session: pname, port });
+    assert(String(own.error).includes("Claude Hub 自己的端口"), `the hub's own port is refused: ${JSON.stringify(own)}`);
+    const killed = await fetch(`${base}/api/sessions/${encodeURIComponent(pname)}`, { method: "DELETE", headers: { Authorization: `Bearer ${token}`, "X-Hub": "1" } });
+    assert(killed.ok, "session closed");
+    await until(async () => (await api("/api/previews")).length === 0, "the preview went with its session");
+    await until(() => refused(again.origin), "its port refuses connections");
+    await until(() => refused(`http://127.0.0.1:${devPort}`), "the dev server ended with the session");
+  }
+
   log("closing a session: a second tap confirms (no native dialog), its processes end");
   page.on("dialog", (d) => {
     pageErrors.push(`unexpected native dialog: ${d.message()}`);

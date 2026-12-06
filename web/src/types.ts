@@ -146,7 +146,13 @@ export type HubState = {
   tasks?: Task[]; // missing in a state cached by an older version
   hooks: { installed: number; total: number; lastEvent?: number; statusLine?: boolean };
   limits?: LimitState; // missing in a state cached by an older version
+  previews?: Preview[]; // missing in a state cached by an older version
 };
+
+/** A dev server on the server, proxied by the hub on a port of its own. */
+export type Preview = { port: number; target: number; session: string; origin: string; opened: number };
+/** A port a session's processes listen on. */
+export type ListenPort = { port: number; proc: string };
 
 export type LimitWindow = { pct: number; resetsAt: number };
 export type LimitState = { fiveHour?: LimitWindow; sevenDay?: LimitWindow; at?: number };

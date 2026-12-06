@@ -2,7 +2,8 @@ import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { api } from "../api";
 import { loadDraft, loadPref, onDraft, saveDraft, savePref } from "../prefs";
 import { childrenLine, childTasks, gitLine, liveTasks, notCleanWhy, projectOf, requestInspect, sessionProject, taskStateText } from "../tasks";
-import type { Session, Task } from "../types";
+import { openPreview } from "../preview";
+import type { Preview, Session, Task } from "../types";
 import PromptCard from "./PromptCard";
 import { age, base, clearField, ContextBar, largeContextText, shortPath, statusText } from "./SessionBits";
 import TaskComposer from "./TaskComposer";
@@ -15,6 +16,7 @@ const coarse = typeof matchMedia === "function" && matchMedia("(pointer: coarse)
 type Props = {
   sessions: Session[];
   tasks: Task[];
+  previews: Preview[];
   dirs: string[];
   composeDir: string; // the project the composer starts on
   composeFocus: number; // changes when ⌘K asks for the composer
@@ -45,7 +47,7 @@ function when(s: Session) {
   return s.doneAt ? `${ago(s.doneAt)}完成` : "";
 }
 
-export default function Board({ sessions, tasks, dirs, composeDir, composeFocus, onOpen, onNew, onToast }: Props) {
+export default function Board({ sessions, tasks, previews, dirs, composeDir, composeFocus, onOpen, onNew, onToast }: Props) {
   const [, tick] = useState(0);
   useEffect(() => {
     const t = window.setInterval(() => tick((n) => n + 1), 30000); // keep "3分前" fresh
@@ -105,7 +107,7 @@ export default function Board({ sessions, tasks, dirs, composeDir, composeFocus,
       ) : (
         <div className="board-grid">
           {list.map((s) => (
-            <Card key={s.name} s={s} task={byName.get(s.name)} kids={childrenLine(childTasks(tasks, s.name))} live={sessions} onOpen={onOpen} onToast={onToast} />
+            <Card key={s.name} s={s} task={byName.get(s.name)} kids={childrenLine(childTasks(tasks, s.name))} live={sessions} previews={previews.filter((p) => p.session === s.name)} onOpen={onOpen} onToast={onToast} />
           ))}
         </div>
       )}
@@ -114,9 +116,9 @@ export default function Board({ sessions, tasks, dirs, composeDir, composeFocus,
   );
 }
 
-type CardProps = { s: Session; task?: Task; kids: string; live: Session[]; onOpen: (name: string) => void; onToast: Props["onToast"] };
+type CardProps = { s: Session; task?: Task; kids: string; live: Session[]; previews: Preview[]; onOpen: (name: string) => void; onToast: Props["onToast"] };
 
-function Card({ s, task, kids, live, onOpen, onToast }: CardProps) {
+function Card({ s, task, kids, live, previews, onOpen, onToast }: CardProps) {
   // Uncontrolled, like the terminal's input bar: a controlled value re-applied
   // by a hub push mid-composition wipes the pinyin of iOS keyboards.
   const box = useRef<HTMLTextAreaElement>(null);
@@ -220,6 +222,15 @@ function Card({ s, task, kids, live, onOpen, onToast }: CardProps) {
         <div className="board-where muted small" title={s.path}>
           📁 {shortPath(s.path)}
           {s.summary?.title && <span> · {s.name}</span>}
+        </div>
+      )}
+      {previews.length > 0 && (
+        <div className="board-previews">
+          {previews.map((p) => (
+            <button key={p.port} className="ghost board-preview" title={`在新窗口打开预览（${p.origin}）`} onClick={() => openPreview(p, onToast)}>
+              🌐 :{p.target}
+            </button>
+          ))}
         </div>
       )}
       {s.summary?.last && (

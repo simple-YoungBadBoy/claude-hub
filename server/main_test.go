@@ -248,3 +248,116 @@ func TestStatusLineLocalOnly(t *testing.T) {
 		t.Fatalf("%d notifications queued", len(s.pushQ))
 	}
 }
+
+// A preview is another port of the same host: same-site, so the browser
+// sends it (and its page's requests) the hub's cookie. The hub must still
+// refuse anything that page tries.
+func TestPreviewOriginCannotUseHub(t *testing.T) {
+	for _, c := range []struct{ name, remote, host, origin, fwd string }{
+		{"tailscale address", "100.64.0.2:5000", "100.82.0.1:7788", "http://100.82.0.1:5173", ""},
+		{"loopback (dev, e2e)", "127.0.0.1:5000", "127.0.0.1:7788", "http://127.0.0.1:41234", ""},
+		{"through tailscale serve", "127.0.0.1:5000", "127.0.0.1:7788", "http://100.82.0.1:5173", "hub.tail.ts.net"},
+	} {
+		r := httptest.NewRequest("GET", "/ws/events", nil)
+		r.RemoteAddr, r.Host = c.remote, c.host
+		r.Header.Set("Origin", c.origin)
+		if c.fwd != "" {
+			r.Header.Set("X-Forwarded-Host", c.fwd)
+		}
+		if checkOrigin(r) {
+			t.Errorf("%s: websocket from a preview origin accepted", c.name)
+		}
+	}
+
+	s := &server{token: "secret-token", mon: tmux.NewMonitor()}
+	mux := http.NewServeMux()
+	s.routes(mux)
+	h := hubHeaders(logRequests(mux))
+	// a write with the cookie the browser attaches, but without X-Hub (a
+	// cross-origin page can't add it without a preflight)
+	r := httptest.NewRequest("POST", "/api/sessions/x/seen", strings.NewReader("{}"))
+	r.Host = "100.82.0.1:7788"
+	r.Header.Set("Origin", "http://100.82.0.1:5173")
+	r.Header.Set("Content-Type", "text/plain")
+	r.AddCookie(&http.Cookie{Name: cookieName, Value: "secret-token"})
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusForbidden {
+		t.Errorf("write without X-Hub from a preview: %d", w.Code)
+	}
+	// and the preflight that X-Hub would need is never granted
+	r = httptest.NewRequest("OPTIONS", "/api/sessions/x/seen", nil)
+	r.Header.Set("Origin", "http://100.82.0.1:5173")
+	r.Header.Set("Access-Control-Request-Method", "POST")
+	r.Header.Set("Access-Control-Request-Headers", "x-hub")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	for k := range w.Header() {
+		if strings.HasPrefix(strings.ToLower(k), "access-control-") {
+			t.Errorf("preflight answered with %s", k)
+		}
+	}
+	if w.Code < 400 {
+		t.Errorf("preflight: %d", w.Code)
+	}
+}
+
+func TestHubResponsesSameOriginOnly(t *testing.T) {
+	s := &server{token: "secret-token", mon: tmux.NewMonitor()}
+	mux := http.NewServeMux()
+	s.routes(mux)
+	h := hubHeaders(logRequests(mux))
+	for _, path := range []string{"/", "/index.html", "/api/version", "/api/state", "/api/sessions/x/raw?path=a.png"} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if got := w.Header().Get("Cross-Origin-Resource-Policy"); got != "same-origin" {
+			t.Errorf("%s (%d): CORP %q", path, w.Code, got)
+		}
+		// a preview's page (same-site) can't frame the logged-in hub
+		if w.Header().Get("X-Frame-Options") != "SAMEORIGIN" || w.Header().Get("Content-Security-Policy") != "frame-ancestors 'self'" {
+			t.Errorf("%s: framing allowed: %v", path, w.Header())
+		}
+	}
+}
+
+func TestAuthedShadowCookie(t *testing.T) {
+	s := &server{token: "secret-token"}
+	r := httptest.NewRequest("GET", "/api/state", nil)
+	r.Header.Set("Cookie", cookieName+"=junk; "+cookieName+"=secret-token")
+	if !s.authed(r) {
+		t.Error("a cookie of the same name set by another page locks the user out")
+	}
+	r.Header.Set("Cookie", cookieName+"=junk")
+	if s.authed(r) {
+		t.Error("junk accepted")
+	}
+	r.Header.Set("Authorization", "Bearer nope")
+	r.Header.Set("Cookie", cookieName+"=secret-token")
+	if s.authed(r) {
+		t.Error("a wrong bearer is not rescued by the cookie")
+	}
+}
+
+func TestPreviewHost(t *testing.T) {
+	for _, c := range []struct {
+		addrs []string
+		want  string
+	}{
+		{[]string{"100.82.0.1:7788", "127.0.0.1:7788"}, "100.82.0.1"},
+		{[]string{"127.0.0.1:7788", "100.82.0.1:7788"}, "100.82.0.1"},
+		{[]string{"127.0.0.1:20000"}, "127.0.0.1"},
+		{[]string{"0.0.0.0:7788"}, "127.0.0.1"},
+		{[]string{"[::]:7788"}, "127.0.0.1"},
+		{[]string{"8.8.8.8:7788"}, "127.0.0.1"},
+		{[]string{"192.168.1.5:7788"}, "127.0.0.1"},
+		{[]string{"[fd7a:115c:a1e0::5]:7788"}, "fd7a:115c:a1e0::5"},
+	} {
+		if got := previewHost(c.addrs); got != c.want {
+			t.Errorf("%v: %s, want %s", c.addrs, got, c.want)
+		}
+	}
+	m := newPreviews([]string{"100.82.0.1:7788", "127.0.0.1:7799"})
+	if !m.Reserved(7788) || !m.Reserved(7799) || m.Reserved(5173) {
+		t.Error("the hub's own ports are reserved")
+	}
+}

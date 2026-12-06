@@ -117,6 +117,8 @@ while IFS= read -r line; do
   elif [[ $line == rec\ * ]]; then     # a conversation of its own
     record "${line#rec }"
     echo "recorded $id"
+  elif [[ $line == serve* ]]; then      # a dev server on a free loopback port, as Claude starts one
+    node "$(dirname "$0")/devserver.mjs" "$CLAUDE_HUB_DATA/devserver.log" &
   elif [[ $line == work* ]]; then       # screen only, no hooks
     echo "✻ Working… (esc to interrupt)"
     sleep 6

@@ -845,3 +845,33 @@ button.term-title:hover:not(:disabled) { background: var(--panel2); }
   .pal-item { padding: 10px; }
   button.term-title { max-width: 46vw; font-size: 14px; }
 }
+
+/* 🌐 预览: a session's dev servers, opened through a proxy on another port */
+.preview-toggle { position: relative; white-space: nowrap; }
+.terms.docked .preview-toggle .tb-label { display: none; } /* a narrow dock: the globe says it */
+.pv-count { margin-left: 4px; font-size: 10.5px; background: var(--accent); color: #fff; border-radius: 99px; padding: 0 5px; }
+.preview-panel { position: absolute; z-index: 20; top: 6px; right: 10px; width: min(440px, calc(100% - 20px)); max-height: calc(100% - 12px); overflow-y: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 8px 30px #0006; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
+.pv-head { display: flex; align-items: baseline; gap: 8px; }
+.pv-head .spacer, .pv-row .spacer { flex: 1; }
+.pv-x { padding: 1px 8px; }
+.pv-list { display: flex; flex-direction: column; gap: 6px; }
+.pv-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.pv-port { font-weight: 600; font-variant-numeric: tabular-nums; }
+.pv-via { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pv-row button { padding: 3px 9px; font-size: 12px; }
+.pv-sub { display: flex; align-items: center; gap: 6px; }
+.pv-rescan { padding: 0 6px; font-size: 12px; }
+.pv-ports { display: flex; flex-wrap: wrap; gap: 6px; }
+.pv-found { padding: 3px 10px; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.pv-form { display: flex; gap: 6px; }
+.pv-form input { flex: 1; min-width: 0; }
+.pv-link { width: 100%; font-size: 11.5px; }
+.pv-note { margin: 0; line-height: 1.5; }
+.pv-note code { font-size: 11px; background: var(--panel2); padding: 1px 4px; border-radius: 4px; word-break: break-all; }
+.board-previews { display: flex; flex-wrap: wrap; gap: 6px; }
+.board-preview { padding: 2px 9px; font-size: 12px; font-variant-numeric: tabular-nums; }
+@media (max-width: 700px) {
+  .term-bar .tb-label { display: none; }
+  .preview-panel { left: 6px; right: 6px; width: auto; top: 4px; }
+  .pv-form input { font-size: 16px; } /* iOS zooms into smaller inputs */
+}

@@ -13,7 +13,7 @@ Mac: Claude Hub.app (Tauri 壳) ──Tailscale──> 服务器 claude-hub (Go,
 
 | 目录 | 内容 |
 |---|---|
-| `server/` | Go 1.22，无框架。`main.go` 路由/鉴权/上传；`internal/tmux` 会话管理与状态识别（有 hooks 时以 hook 事件为准、读屏纠正；没有时读屏：`esc to interrupt` = 工作中）；`internal/hooks` 是 `claude-hub hook` 客户端与 settings.json 安装器；`internal/usage` 增量统计 `~/.claude/projects` 里的 token 用量；`internal/term` pty 跑 `tmux attach` 转 websocket；`internal/poker` 德州引擎+机器人；`internal/pet` 宠物；`internal/hub` 事件广播；`internal/task` 任务（一个需求派一个 Claude：`claude --worktree` 起会话、记录、git 状态、不带强制的清理）；`internal/taskcli` 是 `claude-hub task` 命令行（只连本机 hub 的 HTTP 接口，供主对话里的 Claude 派任务、等结果）；`internal/workspace` 会话目录的只读视图（文件、diff、原始文件） |
+| `server/` | Go 1.22，无框架。`main.go` 路由/鉴权/上传；`internal/tmux` 会话管理与状态识别（有 hooks 时以 hook 事件为准、读屏纠正；没有时读屏：`esc to interrupt` = 工作中）；`internal/hooks` 是 `claude-hub hook` 客户端与 settings.json 安装器；`internal/usage` 增量统计 `~/.claude/projects` 里的 token 用量；`internal/term` pty 跑 `tmux attach` 转 websocket；`internal/poker` 德州引擎+机器人；`internal/pet` 宠物；`internal/hub` 事件广播；`internal/task` 任务（一个需求派一个 Claude：`claude --worktree` 起会话、记录、git 状态、不带强制的清理）；`internal/taskcli` 是 `claude-hub task` 命令行（只连本机 hub 的 HTTP 接口，供主对话里的 Claude 派任务、等结果）；`internal/workspace` 会话目录的只读视图（文件、diff、原始文件）；`internal/preview` 端口预览（带鉴权的反向代理，见安全模型）；`internal/limits` 订阅额度（来自 Claude Code 状态栏数据） |
 | `web/` | Vite + React + TS，编译进 `server/webdist` 再 `go:embed`。界面改动只需重新部署服务器，Mac 端 ⌘R 即可 |
 | `web/public/` | PWA：`manifest.webmanifest`、iOS 图标（`scripts/make-icons.py` 由 `icon.svg` 生成）；手机布局在 `styles.css` 的 `max-width: 700px` 段 |
 | `mac/` | Tauri v2 壳：设置页 + 本地转发 + 原生通知。**尽量不改**——能在 server/web 做的就不要放进 App（App 更新要用户重装） |
@@ -23,6 +23,8 @@ Mac: Claude Hub.app (Tauri 壳) ──Tailscale──> 服务器 claude-hub (Go,
 | `docs/requests.md` | 需求评审记录 |
 
 安全模型：只监听 Tailscale IP + 127.0.0.1（iPhone 的 HTTPS 用 `tailscale serve` 反代到 127.0.0.1，只在 tailnet 内；**永远不能用 `tailscale funnel`**）；token（`data/token`）放 HttpOnly cookie；写操作要求 `X-Hub: 1` 头（挡跨站表单）；websocket 校验 Origin。任何改动不得削弱这些。
+
+端口预览（`internal/preview`）是在此之外唯一新增的监听：用户在页面上显式打开后，hub 在 Tailscale 地址（没有就只在 127.0.0.1）上另开一个端口，反向代理到本机 127.0.0.1 的一个 1024 以上的端口。它必须始终是另一个端口（另一个源），绝不能挂在 hub 自己的地址下面：被预览的页面可能运行任何脚本。预览用一次性票据换自己的 cookie，不接受也不向上游转发 hub 的 token。因为预览和 hub 同主机不同端口（同站），hub 不能靠 SameSite 防它：写操作靠 `X-Hub: 1`，websocket 靠比较「主机:端口」的 Origin，所有响应带 `frame-ancestors 'self'` 和 `Cross-Origin-Resource-Policy: same-origin`。改这些地方时把预览的页面当成攻击者来想。
 
 ## 流程：一个需求从提出到推送
 

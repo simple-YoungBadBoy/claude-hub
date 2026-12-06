@@ -36,6 +36,7 @@ import (
 	"claudehub/internal/mahjong"
 	"claudehub/internal/pet"
 	"claudehub/internal/poker"
+	"claudehub/internal/preview"
 	"claudehub/internal/store"
 	"claudehub/internal/sysinfo"
 	"claudehub/internal/task"
@@ -58,23 +59,24 @@ const cookieName = "claudehub"
 var Version = "dev"
 
 type server struct {
-	dataDir string
-	token   string
-	command string
-	escMs   int // tmux escape-time to set when it's still tmux's 500ms default; <0 = leave alone
-	hub     *hub.Hub
-	mon     *tmux.Monitor
-	table   *poker.Table
-	mahjong *mahjong.Game
-	pet     *pet.Pet
-	usage   *usage.Scanner
-	limits  *limits.Tracker
-	tasks   *task.Manager
-	push    *webpush.Pusher // nil if the VAPID key couldn't be set up
-	looked  atomic.Int64    // unix ms when an open page last said someone is looking
-	pushQ   chan func()     // push sends, one at a time so notifications arrive in order
-	dirsMu  sync.Mutex      // dirs.json read-modify-write
-	up      websocket.Upgrader
+	dataDir  string
+	token    string
+	command  string
+	escMs    int // tmux escape-time to set when it's still tmux's 500ms default; <0 = leave alone
+	hub      *hub.Hub
+	mon      *tmux.Monitor
+	table    *poker.Table
+	mahjong  *mahjong.Game
+	pet      *pet.Pet
+	usage    *usage.Scanner
+	limits   *limits.Tracker
+	tasks    *task.Manager
+	previews *preview.Manager
+	push     *webpush.Pusher // nil if the VAPID key couldn't be set up
+	looked   atomic.Int64    // unix ms when an open page last said someone is looking
+	pushQ    chan func()     // push sends, one at a time so notifications arrive in order
+	dirsMu   sync.Mutex      // dirs.json read-modify-write
+	up       websocket.Upgrader
 }
 
 func main() {
@@ -185,8 +187,22 @@ func main() {
 	s.tasks.PaneSession = tmux.PaneSession
 	go s.tasks.Run(time.Duration(max(*taskGitMs, 500))*time.Millisecond, nil)
 
+	list := listenAddrs(*addrs)
+	s.previews = newPreviews(list)
+	s.previews.OnChange = func(l []preview.Info) { s.hub.Publish("previews", l) }
+	go func() {
+		for range time.Tick(time.Minute) {
+			s.previews.Sweep()
+		}
+	}()
+
 	s.mon.OnList = func(l []tmux.Session) {
 		s.tasks.Sync(l)
+		names := make([]string, len(l))
+		for i, x := range l {
+			names[i] = x.Name
+		}
+		s.previews.Sessions(names) // a preview ends with its session
 		s.hub.Publish("sessions", l)
 	}
 	s.mon.OnTransition = func(name, from, to string) {
@@ -214,12 +230,11 @@ func main() {
 	mux := http.NewServeMux()
 	s.routes(mux)
 
-	list := listenAddrs(*addrs)
 	errc := make(chan error, len(list))
 	for _, a := range list {
 		a := a
 		go func() {
-			srv := &http.Server{Addr: a, Handler: logRequests(mux), ReadHeaderTimeout: 10 * time.Second}
+			srv := &http.Server{Addr: a, Handler: hubHeaders(logRequests(mux)), ReadHeaderTimeout: 10 * time.Second}
 			log.Printf("listening on http://%s", a)
 			errc <- srv.ListenAndServe()
 		}()
@@ -230,12 +245,14 @@ func main() {
 	select {
 	case err := <-errc:
 		term.CloseAll()
+		s.previews.CloseAll()
 		log.Fatal(err)
 	case got := <-sig:
 		// systemd only stops the hub (KillMode=process): close our `tmux
 		// attach` clients ourselves so none are left behind.
 		log.Printf("%v: closing %d terminals", got, term.Open())
 		term.CloseAll()
+		s.previews.CloseAll()
 	}
 }
 
@@ -272,6 +289,59 @@ func listenAddrs(flagVal string) []string {
 		log.Fatalf("找不到 Tailscale IP（%v），用 -addr 指定", err)
 	}
 	return []string{ip + ":7788", "127.0.0.1:7788"}
+}
+
+// tailnetIP reports whether ip is a Tailscale address (100.64.0.0/10 or
+// fd7a:115c:a1e0::/48).
+func tailnetIP(ip net.IP) bool {
+	for _, cidr := range []string{"100.64.0.0/10", "fd7a:115c:a1e0::/48"} {
+		if _, n, _ := net.ParseCIDR(cidr); n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// previewHost is where previews listen: the hub's Tailscale address, else
+// loopback. Never every address, never a public one.
+func previewHost(addrs []string) string {
+	for _, a := range addrs {
+		host, _, err := net.SplitHostPort(strings.TrimSpace(a))
+		if ip := net.ParseIP(host); err == nil && ip != nil && tailnetIP(ip) {
+			return ip.String()
+		}
+	}
+	return "127.0.0.1"
+}
+
+// newPreviews makes the preview manager; the hub's own ports are never
+// proxied.
+func newPreviews(addrs []string) *preview.Manager {
+	own := map[int]bool{}
+	for _, a := range addrs {
+		if _, p, err := net.SplitHostPort(strings.TrimSpace(a)); err == nil {
+			n, _ := strconv.Atoi(p)
+			own[n] = true
+		}
+	}
+	host := previewHost(addrs)
+	log.Printf("previews listen on %s", host)
+	return preview.New(host, cookieName, func(p int) bool { return own[p] })
+}
+
+// hubHeaders marks every hub response as for the hub's own pages only. A
+// preview on another port of this host is same-site, so the browser sends
+// the hub's cookie in its subresources and frames: it must not embed
+// the hub's answers (images, scripts and the like), nor frame the hub's
+// logged-in pages to trick a click out of the user. Handlers may set
+// stricter values (workspace.ServeRaw does).
+func hubHeaders(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'")
+		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		h.ServeHTTP(w, r)
+	})
 }
 
 // statusWriter remembers the status code for the request log.
@@ -331,15 +401,20 @@ func checkOrigin(r *http.Request) bool {
 	return fwd != "" && loopback(r) && strings.EqualFold(u.Host, fwd)
 }
 
+// authed checks the token: the bearer header if there is one, else every
+// cookie of our name (a page on another port of this host can add one of the
+// same name with a longer path, which the browser then sends first).
 func (s *server) authed(r *http.Request) bool {
-	tok := ""
-	if c, err := r.Cookie(cookieName); err == nil {
-		tok = c.Value
-	}
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-		tok = strings.TrimPrefix(h, "Bearer ")
+		return subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(h, "Bearer ")), []byte(s.token)) == 1
 	}
-	return subtle.ConstantTimeCompare([]byte(tok), []byte(s.token)) == 1
+	ok := false
+	for _, c := range r.Cookies() {
+		if c.Name == cookieName && subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.token)) == 1 {
+			ok = true
+		}
+	}
+	return ok
 }
 
 // allowed checks what every API route requires: the token, and the custom
@@ -502,6 +577,7 @@ func (s *server) routes(mux *http.ServeMux) {
 		}
 		n, err := tmux.Rename(r.PathValue("name"), body.Name)
 		if err == nil {
+			s.previews.Renamed(r.PathValue("name"), n)
 			s.mon.Renamed(r.PathValue("name"), n)
 			s.tasks.Renamed(r.PathValue("name"), n)
 		}
@@ -717,6 +793,46 @@ func (s *server) routes(mux *http.ServeMux) {
 		return nil, nil
 	}))
 
+	// previews of a session's dev servers (see internal/preview)
+	mux.HandleFunc("GET /api/sessions/{name}/ports", s.api(func(r *http.Request) (any, error) {
+		name := r.PathValue("name")
+		if !tmux.Exists(name) {
+			return nil, errors.New("会话不存在")
+		}
+		ports := []preview.Port{}
+		for _, p := range preview.Listening(tmux.PanePIDs()[name]) {
+			if p.Port >= preview.MinPort && !s.previews.Reserved(p.Port) && !s.previews.IsPreviewPort(p.Port) {
+				ports = append(ports, p)
+			}
+		}
+		return map[string]any{"ports": ports}, nil
+	}))
+	mux.HandleFunc("GET /api/previews", s.api(func(r *http.Request) (any, error) { return s.previews.List(), nil }))
+	mux.HandleFunc("POST /api/previews", s.api(func(r *http.Request) (any, error) {
+		var body struct {
+			Session string
+			Port    int
+		}
+		if err := decode(r, &body); err != nil {
+			return nil, err
+		}
+		if !tmux.Exists(body.Session) {
+			return nil, errors.New("会话不存在")
+		}
+		return s.previews.Open(body.Session, body.Port)
+	}))
+	// a one-time ticket: the page opens its URL, the preview trades it for a
+	// cookie of its own (the hub's token never goes to a preview)
+	mux.HandleFunc("POST /api/previews/{port}/ticket", s.api(func(r *http.Request) (any, error) {
+		port, _ := strconv.Atoi(r.PathValue("port"))
+		u, err := s.previews.Ticket(port)
+		return map[string]string{"url": u}, err
+	}))
+	mux.HandleFunc("DELETE /api/previews/{port}", s.api(func(r *http.Request) (any, error) {
+		port, _ := strconv.Atoi(r.PathValue("port"))
+		return nil, s.previews.Close(port)
+	}))
+
 	mux.HandleFunc("GET /ws/term/{name}", func(w http.ResponseWriter, r *http.Request) {
 		if !s.authed(r) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -840,6 +956,7 @@ func (s *server) state() map[string]any {
 		"tasks":    s.tasks.List(),
 		"hooks":    s.hooksInfo(),
 		"limits":   s.limits.Get(),
+		"previews": s.previews.List(),
 	}
 }
 

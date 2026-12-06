@@ -4,12 +4,13 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
 import { api, upload, wsURL } from "../api";
-import type { Session } from "../types";
+import type { Preview, Session } from "../types";
 import { getTheme, onTheme, type Theme } from "../theme";
 import { pathLinks } from "../termLinks";
 import { liveSocket, type LiveSocket } from "../livesock";
 import { getFontSize, loadDraft, onDraft, onFontSize, saveDraft } from "../prefs";
 import PromptCard from "./PromptCard";
+import PreviewPanel from "./PreviewPanel";
 import { clearField } from "./SessionBits";
 import { shrinkImage } from "../shrink";
 import type { InspectTab } from "./Inspector";
@@ -21,6 +22,7 @@ const Inspector = lazy(() => import("./Inspector"));
 type Props = {
   session: string;
   info?: Session;
+  previews: Preview[];
   visible: boolean;
   docked?: boolean; // shown beside another tab: don't steal the keyboard
   onToast: (msg: string, err?: boolean) => void;
@@ -202,7 +204,7 @@ type Sugg = { kind: "file" | "cmd"; start: number; end: number; items: SuggItem[
 // keys that go straight to Claude while the input bar is empty
 const PASS_EMPTY: Record<string, string> = { ArrowUp: "\x1b[A", ArrowDown: "\x1b[B", Tab: "\t" };
 
-export default function Terminal({ session, info, visible, docked, onToast, onPalette }: Props) {
+export default function Terminal({ session, info, previews, visible, docked, onToast, onPalette }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const termRef = useRef<XTerm | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -262,6 +264,8 @@ export default function Terminal({ session, info, visible, docked, onToast, onPa
   const toastRef = useRef(onToast);
   toastRef.current = onToast;
   const [insp, setInsp] = useState<InspectTab | null>(null);
+  const [pv, setPv] = useState(false);
+  const myPreviews = previews.filter((p) => p.session === session).length;
   const [inspFile, setInspFile] = useState<{ path: string; n: number }>();
   // 看改动 on a task card: open on the tab it asked for
   useEffect(() => {
@@ -746,6 +750,10 @@ export default function Terminal({ session, info, visible, docked, onToast, onPa
         <button className={`ghost insp-toggle ${insp ? "on" : ""}`} title="对话记录、git 改动、文件（只读）" onClick={() => setInsp(insp ? null : "chat")}>
           📖 查看
         </button>
+        <button className={`ghost preview-toggle ${pv ? "on" : ""}`} title="在浏览器里打开这个会话起的网页服务（dev server）" onClick={() => setPv(!pv)}>
+          🌐<span className="tb-label"> 预览</span>
+          {myPreviews > 0 && <span className="pv-count">{myPreviews}</span>}
+        </button>
         <button className={`ghost bar-toggle ${compose ? "on" : ""}`} title={compose ? "关掉输入栏，直接在终端里打字" : "打开输入栏（本地输入，不等回显，中文更顺）"} onClick={() => setCompose(!compose)}>
           ⌨ 输入栏
         </button>
@@ -765,6 +773,7 @@ export default function Terminal({ session, info, visible, docked, onToast, onPa
       </div>
       <div className="term-main">
         <div className="term-box" ref={box} />
+        {pv && <PreviewPanel session={session} previews={previews} onClose={() => setPv(false)} onToast={onToast} />}
         {insp && (
           <Suspense fallback={<div className="inspector insp-loading">加载中…</div>}>
             <Inspector session={session} status={info?.status ?? ""} active={visible} tab={insp} file={inspFile} onTab={setInsp} onClose={() => setInsp(null)} onToast={onToast} />

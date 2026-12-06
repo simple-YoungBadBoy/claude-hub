@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, connectEvents, onUnauthorized, Unauthorized } from "./api";
-import type { HubState, LimitState, MahjongView, PetState, PokerView, Session, Task } from "./types";
+import type { HubState, LimitState, MahjongView, PetState, PokerView, Preview, Session, Task } from "./types";
 import { LIMIT_WARN, live, pctText, resetText } from "./limits";
 import { liveTasks, projectOf, sessionProject } from "./tasks";
 import { chime, notify } from "./notify";
@@ -176,6 +176,9 @@ export default function App() {
           break;
         case "limits":
           setSt((s) => (s ? { ...s, limits: data as LimitState } : s));
+          break;
+        case "previews":
+          setSt((s) => (s ? { ...s, previews: data as Preview[] } : s));
           break;
         case "limitAlert": {
           // the server pushes it to phones when nobody is looking; here it is said once by this page
@@ -549,6 +552,7 @@ export default function App() {
                 key={n}
                 session={n}
                 info={st.sessions.find((x) => x.name === n)}
+                previews={st.previews ?? []}
                 visible={(tab === "chat" || docked) && active === n}
                 docked={docked}
                 onToast={toast}
@@ -571,6 +575,7 @@ export default function App() {
               <Board
                 sessions={st.sessions}
                 tasks={st.tasks ?? []}
+                previews={st.previews ?? []}
                 dirs={st.dirs}
                 composeDir={compose.n ? compose.dir : lastProject}
                 composeFocus={compose.n}
