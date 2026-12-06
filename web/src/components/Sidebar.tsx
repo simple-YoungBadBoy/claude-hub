@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
-import type { HubState, Session } from "../types";
+import { liveTasks, sessionProject } from "../tasks";
+import type { HubState, Session, Task } from "../types";
 import PushToggle from "./PushToggle";
 import { age, base, ContextBar, shortPath, statusText } from "./SessionBits";
 
 type Props = {
   sessions: Session[];
+  tasks?: Task[];
   hooks: HubState["hooks"];
   active: string | null;
   onOpen: (name: string) => void;
@@ -16,10 +18,18 @@ type Props = {
 
 const rank: Record<string, number> = { waiting: 0, error: 1, working: 2, idle: 3, "": 4 };
 
-/** Claude sessions grouped by project directory, the ones that need you first. */
-export function groupSessions(sessions: Session[]) {
+/**
+ * Claude sessions grouped by project, the ones that need you first. A task's
+ * session belongs to its project, and so does any session inside one of the
+ * project's Claude Code worktrees (<repo>/.claude/worktrees/<name>).
+ */
+export function groupSessions(sessions: Session[], tasks?: Task[]) {
+  const byName = liveTasks(tasks);
   const by = new Map<string, Session[]>();
-  for (const s of sessions.filter((x) => x.claude)) by.set(s.path, [...(by.get(s.path) ?? []), s]);
+  for (const s of sessions.filter((x) => x.claude)) {
+    const p = sessionProject(s, byName);
+    by.set(p, [...(by.get(p) ?? []), s]);
+  }
   const order = (a: Session, b: Session) => rank[a.status] - rank[b.status] || b.created - a.created;
   const groups = [...by.entries()].map(([dir, list]) => ({ dir, list: list.sort(order) }));
   return groups.sort((a, b) => order(a.list[0], b.list[0]));
@@ -35,7 +45,8 @@ export default function Sidebar(p: Props) {
     const t = setTimeout(() => setArm(null), 4000);
     return () => clearTimeout(t);
   }, [arm]);
-  const groups = groupSessions(p.sessions);
+  const groups = groupSessions(p.sessions, p.tasks);
+  const tasks = liveTasks(p.tasks);
   const others = p.sessions.filter((s) => !s.claude);
   const keyOf = new Map(groups.flatMap((g) => g.list).map((s, i) => [s.name, i + 1]));
   const row = (s: Session) => (
@@ -67,7 +78,14 @@ export default function Sidebar(p: Props) {
             {s.claude && s.unread && <span className="unread-dot" title="做完了，你还没看" />}
           </div>
         )}
-        {s.claude && s.summary?.title && <div className="session-title">{s.summary.title}</div>}
+        {s.claude && (tasks.get(s.name)?.title || s.summary?.title) && <div className="session-title">{tasks.get(s.name)?.title || s.summary?.title}</div>}
+        {tasks.has(s.name) && (
+          <div className="session-branch" title={tasks.get(s.name)?.worktreePath}>
+            <span className="task-mark">任务</span>
+            {tasks.get(s.name)?.branch && ` ⎇ ${tasks.get(s.name)?.git?.branch || tasks.get(s.name)?.branch}`}
+          </div>
+        )}
+        {!tasks.get(s.name)?.branch && s.path.includes("/.claude/worktrees/") && <div className="session-branch">⎇ {s.path.split("/.claude/worktrees/")[1]}</div>}
         {s.claude && s.status === "idle" && s.summary?.last && (
           <div className="session-last" title={s.summary.last}>
             ↳ {s.summary.last}

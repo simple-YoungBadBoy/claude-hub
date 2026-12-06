@@ -91,6 +91,28 @@ func Read(panes map[string][]int) *Info {
 	return in
 }
 
+// Memory reads only the available and total memory (cheap: no process walk).
+func Memory() (avail, total int64, ok bool) {
+	mem, err := os.ReadFile(filepath.Join(Proc, "meminfo"))
+	if err != nil {
+		return 0, 0, false
+	}
+	for _, l := range strings.Split(string(mem), "\n") {
+		f := strings.Fields(l)
+		if len(f) < 2 {
+			continue
+		}
+		kb, _ := strconv.ParseInt(f[1], 10, 64)
+		switch f[0] {
+		case "MemTotal:":
+			total = kb << 10
+		case "MemAvailable:":
+			avail = kb << 10
+		}
+	}
+	return avail, total, total > 0
+}
+
 // procs reads every process's parent and resident size.
 func procs() (children map[int][]int, rss map[int]int64) {
 	children, rss = map[int][]int{}, map[int]int64{}

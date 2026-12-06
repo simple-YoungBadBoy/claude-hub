@@ -112,7 +112,7 @@ func listAll() ([]Session, map[string]bool, error) {
 		return nil, nil, err
 	}
 	byName := map[string]*Session{}
-	var list []Session
+	list := []Session{} // never nil once listed: nil means "not polled yet"
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 		f := strings.Split(line, "\t")
 		if len(f) < 3 {
@@ -181,6 +181,21 @@ func Exists(name string) bool {
 
 // Create starts a detached session running command in dir and returns its name.
 func Create(name, dir, command string) (string, error) {
+	return CreateArgv(name, dir, []string{command})
+}
+
+// CreateArgv is Create with the pane's program given as an argument vector:
+// with more than one element tmux runs it directly, without a shell.
+func CreateArgv(name, dir string, argv []string) (string, error) {
+	if len(argv) == 0 {
+		return "", errors.New("no command")
+	}
+	for _, a := range argv {
+		// tmux reads an argument ending in ";" as the end of the command
+		if strings.HasSuffix(a, ";") {
+			return "", errors.New("command argument ends with ;")
+		}
+	}
 	base := SanitizeName(name)
 	if base == "" {
 		base = time.Now().Format("0102-1504")
@@ -198,7 +213,8 @@ func Create(name, dir, command string) (string, error) {
 	}
 	// the chained set-option marks the new session (it is the current one),
 	// so the list shows it as a Claude session before claude has started
-	args := []string{"new-session", "-d", "-s", final, "-c", dir, "-x", "160", "-y", "45", command, ";", "set-option", "@claudehub", "1"}
+	args := append([]string{"new-session", "-d", "-s", final, "-c", dir, "-x", "160", "-y", "45"}, argv...)
+	args = append(args, ";", "set-option", "@claudehub", "1")
 	if err := newSession(args); err != nil {
 		return "", err
 	}

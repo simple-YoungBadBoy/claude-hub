@@ -12,7 +12,52 @@ hook() { # event [tool] [ntype] [message] [more JSON fields]
     "$1" "$TRANSCRIPT" "${2:-}" "${3:-}" "${4:-}" "${5:-}" | "$CLAUDE_HUB_BIN" hook
 }
 TRANSCRIPT="$CLAUDE_HUB_DATA/fake-transcript.jsonl"
+# A conversation of its own, named the way Claude Code names it: in a record
+# per process, <config>/sessions/<pid>.json. Args: title [last words]
+record() {
+  id=$(printf '%08x-0000-4000-8000-%012d' $$ $RANDOM)
+  cwd=$(pwd -P)
+  proj="$CLAUDE_CONFIG_DIR/projects/${cwd//[^A-Za-z0-9-]/-}"
+  mkdir -p "$proj" "$CLAUDE_CONFIG_DIR/sessions"
+  printf '{"type":"ai-title","aiTitle":"%s"}\n' "$1" > "$proj/$id.jsonl"
+  if [[ -n ${2:-} ]]; then
+    printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$2" >> "$proj/$id.jsonl"
+  fi
+  start=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
+  printf '{"pid":%d,"sessionId":"%s","cwd":"%s","procStart":"%s"}' $$ "$id" "$cwd" "$start" > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+}
+# The arguments the hub passes, as the real CLI reads them.
+wt="" prompt=""
+while (($#)); do
+  case $1 in
+  --worktree | -w) wt=$2; shift 2 ;;
+  --model | --resume) shift 2 ;;
+  --*) shift ;;
+  *) prompt=$1; shift ;;
+  esac
+done
+if [[ -n $wt ]]; then
+  # what `claude --worktree <name>` does (observed with Claude Code 2.1):
+  # <repo>/.claude/worktrees/<name> on a new branch worktree-<name> from the
+  # remote's default branch (else HEAD), locked while it runs, and the
+  # process works inside it
+  top=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "Error creating worktree: not a git repository"; exit 1; }
+  path="$top/.claude/worktrees/$wt"
+  from=$(git -C "$top" symbolic-ref -q --short refs/remotes/origin/HEAD || echo HEAD)
+  git -C "$top" worktree add -q -b "worktree-$wt" "$path" "$from" >/dev/null 2>&1 || { echo "Error creating worktree"; exit 1; }
+  start=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
+  git -C "$top" worktree lock --reason "claude session $wt (pid $$ start $start)" "$path"
+  cd "$path" || exit 1
+fi
 echo "fake claude ready"
+if [[ -n $prompt ]]; then             # a prompt on the command line is submitted at once
+  printf 'task: %s\n' "$prompt"
+  echo "✻ Working… (esc to interrupt)"
+  sleep 3
+  record "${prompt:0:40}" "任务做完了：${prompt:0:20}"
+  clear
+  echo "finished"
+fi
 printf '> '
 while IFS= read -r line; do
   echo "got: $line"
@@ -62,15 +107,8 @@ while IFS= read -r line; do
     hook Stop
     clear
     echo "answered: $answer"
-  elif [[ $line == rec\ * ]]; then     # a conversation of its own, named the way
-    # Claude Code names it: in a record per process, <config>/sessions/<pid>.json
-    id=$(printf '%08x-0000-4000-8000-%012d' $$ $RANDOM)
-    cwd=$(pwd -P)
-    proj="$CLAUDE_CONFIG_DIR/projects/${cwd//[^A-Za-z0-9-]/-}"
-    mkdir -p "$proj" "$CLAUDE_CONFIG_DIR/sessions"
-    printf '{"type":"ai-title","aiTitle":"%s"}\n' "${line#rec }" > "$proj/$id.jsonl"
-    start=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
-    printf '{"pid":%d,"sessionId":"%s","cwd":"%s","procStart":"%s"}' $$ "$id" "$cwd" "$start" > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+  elif [[ $line == rec\ * ]]; then     # a conversation of its own
+    record "${line#rec }"
     echo "recorded $id"
   elif [[ $line == work* ]]; then       # screen only, no hooks
     echo "✻ Working… (esc to interrupt)"

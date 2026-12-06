@@ -114,6 +114,26 @@ export type PetState = {
 export type Food = { id: string; name: string; emoji: string; cost: number; satiety: number; mood: number };
 export type Hat = { id: string; name: string; emoji: string; cost: number; level: number };
 
+export type TaskState = "starting" | "working" | "waiting" | "review" | "ended";
+export type Task = {
+  id: string;
+  dir: string; // the project's main checkout
+  text: string;
+  title: string;
+  session: string;
+  worktree?: string;
+  worktreePath?: string;
+  branch?: string;
+  model?: string;
+  created: number;
+  ended?: number;
+  last?: string; // the worker's last words
+  removed?: boolean; // worktree removed
+  branchGone?: boolean;
+  state: TaskState;
+  git?: { exists: boolean; branch?: string; base?: string; dirty: number; ahead: number; clean: boolean; at: number };
+};
+
 export type HubState = {
   sessions: Session[];
   poker: PokerView;
@@ -122,6 +142,7 @@ export type HubState = {
   foods: Food[];
   hats: Hat[];
   dirs: string[];
+  tasks?: Task[]; // missing in a state cached by an older version
   hooks: { installed: number; total: number; lastEvent?: number };
 };
 

@@ -63,13 +63,17 @@ const env = {
   CLAUDE_HUB_BIN: bin,
 };
 delete env.TMUX;
-const server = spawn(bin, ["-addr", `127.0.0.1:${port}`, "-data", data, "-tmux-socket", socket, "-cmd", fake, "-mahjong-bot-ms", "40"], {
-  stdio: ["ignore", "pipe", "pipe"],
-  env,
-});
 let serverLog = "";
-server.stdout.on("data", (d) => (serverLog += d));
-server.stderr.on("data", (d) => (serverLog += d));
+const startServer = () => {
+  const p = spawn(bin, ["-addr", `127.0.0.1:${port}`, "-data", data, "-tmux-socket", socket, "-cmd", fake, "-mahjong-bot-ms", "40", "-task-git-ms", "700"], {
+    stdio: ["ignore", "pipe", "pipe"],
+    env,
+  });
+  p.stdout.on("data", (d) => (serverLog += d));
+  p.stderr.on("data", (d) => (serverLog += d));
+  return p;
+};
+let server = startServer();
 
 let browser;
 let page;
@@ -1073,6 +1077,171 @@ try {
       return true; // no sessions left → tmux server gone
     }
   }, "session killed");
+
+  log("tasks: ⌘K opens the 派任务 composer on a project; two requirements go out at once, each in its own worktree");
+  const gitEnv = { ...env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "e2e", GIT_AUTHOR_EMAIL: "e2e@example.com", GIT_COMMITTER_NAME: "e2e", GIT_COMMITTER_EMAIL: "e2e@example.com" };
+  const tgit = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", env: gitEnv });
+  const proj = join(data, "proj");
+  mkdirSync(proj);
+  tgit(proj, "init", "-q", "-b", "main");
+  writeFileSync(join(proj, "README.md"), "proj\n");
+  tgit(proj, "add", ".");
+  tgit(proj, "commit", "-qm", "init");
+  const mainSess = (await api("/api/sessions", { name: "proj-main", dir: proj })).name; // makes it a known project
+  await until(() => screen(mainSess).includes("fake claude ready"), "project session started");
+  await page.keyboard.press(isMac ? "Meta+k" : "Control+Shift+K");
+  await page.keyboard.type("给 proj 派任务");
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(".task-compose textarea:focus");
+  assert((await page.inputValue(".tc-proj")) === proj, "composer on the project ⌘K named");
+  await page.waitForSelector('.tc-hint:has-text("新分支从 main 开出")');
+  const hostile = "导出支持 CSV（带 'quote' 和 $(echo pwned) `id`）";
+  await page.keyboard.type("Fix login button");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type(hostile);
+  await page.waitForSelector('.tc-go:has-text("派 2 个任务")');
+  await page.locator(".task-compose textarea").evaluate((el) => el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })));
+  await page.keyboard.press("Control+Enter");
+  await sleep(300);
+  assert(!(await api("/api/state")).tasks?.length, "no dispatch while an IME is composing");
+  await page.locator(".task-compose textarea").evaluate((el) => el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })));
+  await page.waitForTimeout(150);
+  await page.screenshot({ path: join(out, "9-task-composer.png") });
+  await page.keyboard.press("Control+Enter");
+  const tasks = await until(async () => {
+    const l = (await api("/api/state")).tasks;
+    return l?.length === 2 && l;
+  }, "two tasks dispatched");
+  await until(async () => (await page.inputValue(".task-compose textarea")) === "", "composer cleared after dispatch");
+  assert((await page.evaluate(() => localStorage.getItem("hub.taskDraft"))) === null, "draft forgotten after dispatch");
+  const ta = tasks.find((t) => t.title === "Fix login button");
+  const tb = tasks.find((t) => t.title !== "Fix login button");
+  assert(ta && tb, `titles: ${tasks.map((t) => t.title)}`);
+  assert(ta.worktree === "fix-login-button" && ta.branch === "worktree-fix-login-button" && ta.worktreePath === join(proj, ".claude/worktrees/fix-login-button"), `task a: ${JSON.stringify(ta)}`);
+  assert(tb.worktree === "csv-quote-echo-pwned-id", `task b named from the ASCII words of its title: ${tb.worktree}`);
+  await until(() => screen(ta.session).includes("task: Fix login button"), "worker a got its requirement");
+  await until(() => screen(tb.session).replace(/\s+/g, "").includes(("task: " + hostile).replace(/\s+/g, "")), "worker b got its requirement verbatim, nothing expanded");
+  assert(!existsSync(join(proj, ".claude/worktrees", tb.worktree, "pwned")), "nothing ran");
+  assert(tgit(proj, "status", "--porcelain") === "", "the main checkout stays clean (.claude/worktrees excluded)");
+  assert(readFileSync(join(proj, ".git/info/exclude"), "utf8").includes("/.claude/worktrees/"), "excluded via .git/info/exclude");
+  const cardA = page.locator(`.board-card[data-task="${ta.id}"]`);
+  const cardB = page.locator(`.board-card[data-task="${tb.id}"]`);
+  await cardA.locator('.task-branch:has-text("worktree-fix-login-button")').waitFor();
+  await cardB.locator(`.task-branch:has-text("${tb.branch}")`).waitFor();
+  assert((await cardA.locator(".board-title").innerText()) === "Fix login button", "the requirement is the card's title");
+  await cardA.locator(".task-mark").waitFor();
+
+  log("tasks: the sidebar shows them under the project, with their branch");
+  const projGroup = page.locator('.project:has(.project-head:has-text("proj"))');
+  await until(async () => (await projGroup.locator(".session").count()) === 3, "two tasks and the plain session under proj");
+  await projGroup.locator('.session-branch:has-text("worktree-fix-login-button")').waitFor();
+  const inWt = (await api("/api/sessions", { name: "in-worktree", dir: ta.worktreePath })).name; // not a task, but inside one's worktree
+  await until(async () => (await projGroup.locator(".session").count()) === 4, "a session inside a worktree groups under its repository");
+  await projGroup.locator(`.session:has-text("${inWt}") .session-branch:has-text("fix-login-button")`).waitFor();
+  tmux("kill-session", "-t", `=${inWt}`);
+
+  log("tasks: a finished turn is 待验收 with its actions; the card counts changes and commits");
+  await cardA.locator('.board-status:has-text("待验收")').waitFor({ timeout: 20000 });
+  await cardB.locator('.board-status:has-text("待验收")').waitFor({ timeout: 20000 });
+  await cardA.locator('.task-actions button:has-text("看改动")').waitFor();
+  await cardA.locator('.task-git:has-text("改了 0 个文件 · 领先 0 个提交")').waitFor();
+  writeFileSync(join(ta.worktreePath, "login.txt"), "fixed\n");
+  await cardA.locator('.task-git:has-text("改了 1 个文件 · 领先 0 个提交")').waitFor({ timeout: 10000 });
+  await cardA.locator('.task-why:has-text("1 个文件没提交")').waitFor();
+  tgit(ta.worktreePath, "add", ".");
+  tgit(ta.worktreePath, "commit", "-qm", "fix login");
+  await cardA.locator('.task-git:has-text("改了 0 个文件 · 领先 1 个提交")').waitFor({ timeout: 10000 });
+  await cardA.locator('.task-why:has-text("1 个提交没合并进 main")').waitFor();
+  assert(await cardA.locator(".task-clean").isDisabled(), "清理 is disabled while a commit is unmerged");
+  const refused = await api(`/api/tasks/${ta.id}/finish`, { clean: true });
+  assert(String(refused.error).includes("没合并"), `the server refuses too: ${JSON.stringify(refused)}`);
+  assert(tmux("ls").includes(ta.session + ":"), "a refused clean-up leaves the session running");
+  await page.screenshot({ path: join(out, "9-task-cards.png") });
+  await page.click(".theme-btn");
+  await page.waitForTimeout(300);
+  await page.screenshot({ path: join(out, "9-task-cards-light.png") });
+  await page.click(".theme-btn");
+
+  log("tasks: the cards fit a phone");
+  {
+    const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+    await phone.addCookies([{ name: "claudehub", value: token, url: base }]);
+    const m = await phone.newPage();
+    m.on("pageerror", (e) => pageErrors.push("phone: " + String(e)));
+    await m.goto(base);
+    await m.tap('nav.tabs button:has-text("总览")');
+    await m.waitForSelector(`.board-card[data-task="${ta.id}"] .task-actions`);
+    assert(!(await m.locator(".tc-opts").isVisible()), "the composer is compact until used");
+    await m.tap(".task-compose textarea");
+    await m.waitForSelector(".tc-opts .tc-go");
+    await m.locator(".task-compose textarea").fill("手机上写的需求\n\n第二个");
+    await m.waitForSelector('.tc-go:has-text("派 2 个任务")');
+    const w = await m.evaluate(() => [document.documentElement.scrollWidth, innerWidth]);
+    assert(w[0] <= w[1], `tasks fit the phone width (${w})`);
+    await m.screenshot({ path: join(out, "9-phone-composer.png") });
+    await m.locator(".task-compose textarea").fill("");
+    await m.locator(`.board-card[data-task="${ta.id}"]`).scrollIntoViewIfNeeded();
+    await m.screenshot({ path: join(out, "9-phone-task-card.png") });
+    await m.evaluate(() => localStorage.setItem("hub.theme", "light"));
+    await m.reload();
+    await m.locator(`.board-card[data-task="${ta.id}"]`).scrollIntoViewIfNeeded();
+    await m.screenshot({ path: join(out, "9-phone-task-card-light.png") });
+    await phone.close();
+  }
+
+  log("tasks: 让它合并 sends the worker a ready-made request");
+  await cardA.locator('.task-actions button:has-text("让它合并")').click();
+  await until(() => screen(ta.session).includes("got: 请把这个任务的改动都提交"), "merge request reached the worker");
+  await sleep(500);
+
+  log("tasks: merged, 清理 (two taps) closes the session and removes worktree and branch; it moves to 已完成");
+  tgit(proj, "merge", "-q", "--no-edit", "worktree-fix-login-button");
+  await until(async () => !(await cardA.locator(".task-clean").isDisabled()), "清理 enabled once merged", 15000);
+  await cardA.locator(".task-clean").click();
+  await cardA.locator('.task-clean.armed:has-text("再点一次")').waitFor();
+  assert(existsSync(ta.worktreePath), "the first tap only asks");
+  await cardA.locator(".task-clean.armed").click();
+  await until(() => !existsSync(ta.worktreePath), "worktree removed");
+  assert(tgit(proj, "branch", "--list", "worktree-fix-login-button").trim() === "", "merged branch deleted");
+  await until(() => !tmux("ls").includes(ta.session + ":"), "task session closed");
+  await page.click('.th-toggle:has-text("已完成的任务")');
+  const histA = page.locator(`.th-row[data-task="${ta.id}"]`);
+  await histA.locator('.th-title:has-text("Fix login button")').waitFor();
+  await histA.locator('.th-last:has-text("任务做完了")').waitFor();
+
+  log("tasks: 看改动 opens the session with ± 改动; closing only the session keeps the worktree, cleaned later from 已完成");
+  await cardB.locator('.task-actions button:has-text("看改动")').click();
+  await page.waitForSelector('nav.tabs button.on:has-text("对话")');
+  await page.waitForSelector('.insp-tabs button.on:has-text("改动")');
+  await page.waitForSelector('.git-head:has-text("' + tb.branch + '"), .inspector:has-text("' + tb.branch + '")');
+  await page.click(".insp-close");
+  await page.click('nav.tabs button:has-text("总览")');
+  await cardB.locator(".task-close").click();
+  await cardB.locator(".task-close.armed").click();
+  await until(() => !tmux("ls").includes(tb.session + ":"), "task b session closed");
+  const histB = page.locator(`.th-row[data-task="${tb.id}"]`);
+  await histB.locator('.th-meta:has-text("worktree 还在")').waitFor();
+  assert(existsSync(tb.worktreePath), "worktree kept");
+
+  log("tasks: history survives a server restart");
+  server.kill();
+  await until(() => server.exitCode !== null || server.signalCode !== null, "server stopped");
+  server = startServer();
+  await until(async () => (await fetch(`${base}/api/version`)).ok, "server back");
+  await page.reload();
+  await page.waitForSelector('.th-toggle:has-text("已完成的任务 2")');
+  await histB.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: join(out, "9-task-history.png") });
+  await histB.locator('button:has-text("清理 worktree")').click();
+  await until(() => !existsSync(tb.worktreePath), "worktree b cleaned from history");
+  assert(tgit(proj, "branch", "--list", tb.branch).trim() === "", "its unchanged branch deleted");
+  await histB.locator('.th-meta:not(:has-text("worktree 还在"))').waitFor();
+  await histB.locator(".th-del").click();
+  await histB.locator(".th-del.armed").click();
+  await histB.waitFor({ state: "detached" });
+  assert((await api("/api/state")).tasks.length === 1, "record deleted");
+  tmux("kill-session", "-t", `=${mainSess}`);
 
   log("总览 with no Claude session: a line and a 新对话 button");
   await page.click('nav.tabs button:has-text("总览")');

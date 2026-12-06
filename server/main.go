@@ -37,6 +37,7 @@ import (
 	"claudehub/internal/poker"
 	"claudehub/internal/store"
 	"claudehub/internal/sysinfo"
+	"claudehub/internal/task"
 	"claudehub/internal/term"
 	"claudehub/internal/tmux"
 	"claudehub/internal/usage"
@@ -65,6 +66,7 @@ type server struct {
 	mahjong *mahjong.Game
 	pet     *pet.Pet
 	usage   *usage.Scanner
+	tasks   *task.Manager
 	push    *webpush.Pusher // nil if the VAPID key couldn't be set up
 	looked  atomic.Int64    // unix ms when an open page last said someone is looking
 	pushQ   chan func()     // push sends, one at a time so notifications arrive in order
@@ -90,6 +92,7 @@ func main() {
 	socket := flag.String("tmux-socket", "", "use a private tmux server (tmux -L NAME); for tests")
 	escMs := flag.Int("tmux-escape-time", 10, "lower tmux's escape-time to this many ms if it is still the 500ms default (Esc reacts at once); -1 leaves it alone")
 	mjBotMs := flag.Int("mahjong-bot-ms", -1, "fixed thinking time of the mahjong bots in ms; for tests")
+	taskGitMs := flag.Int("task-git-ms", 10000, "how often to re-read the git state of tasks' worktrees, in ms")
 	version := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 	if *version {
@@ -156,9 +159,23 @@ func main() {
 		s.push = p
 	}
 
-	s.mon.OnList = func(l []tmux.Session) { s.hub.Publish("sessions", l) }
+	s.tasks = task.Open(s.dataDir)
+	s.tasks.Command = s.command
+	s.tasks.Mem = sysinfo.Memory
+	s.tasks.ConfigFile = claudeConfigFile()
+	s.tasks.OnChange = func(l []task.Task) { s.hub.Publish("tasks", l) }
+	s.tasks.Sessions = s.mon.Sessions
+	go s.tasks.Run(time.Duration(max(*taskGitMs, 500))*time.Millisecond, nil)
+
+	s.mon.OnList = func(l []tmux.Session) {
+		s.tasks.Sync(l)
+		s.hub.Publish("sessions", l)
+	}
 	s.mon.OnTransition = func(name, from, to string) {
 		s.hub.Publish("status", map[string]string{"name": name, "from": from, "to": to})
+		if from == "working" {
+			go s.tasks.RefreshGit(false) // a turn ended: its changes are worth a look
+		}
 		switch {
 		case from == "working" && to == "idle":
 			s.pet.TaskDone(name)
@@ -467,6 +484,7 @@ func (s *server) routes(mux *http.ServeMux) {
 		n, err := tmux.Rename(r.PathValue("name"), body.Name)
 		if err == nil {
 			s.mon.Renamed(r.PathValue("name"), n)
+			s.tasks.Renamed(r.PathValue("name"), n)
 		}
 		s.mon.Poke()
 		return map[string]string{"name": n}, err
@@ -591,6 +609,53 @@ func (s *server) routes(mux *http.ServeMux) {
 			c.Key = key
 		}
 		return c, err
+	}))
+
+	// tasks: one requirement, one session, usually in its own worktree
+	mux.HandleFunc("GET /api/tasks/project", s.api(func(r *http.Request) (any, error) {
+		dir := filepath.Clean(expandHome(strings.TrimSpace(r.URL.Query().Get("dir"))))
+		if st, err := os.Stat(dir); !filepath.IsAbs(dir) || err != nil || !st.IsDir() {
+			return task.Project{Dir: dir}, nil
+		}
+		return task.Inspect(dir), nil
+	}))
+	mux.HandleFunc("POST /api/tasks", s.api(func(r *http.Request) (any, error) {
+		var req task.Request
+		if err := decode(r, &req); err != nil {
+			return nil, err
+		}
+		req.Dir = expandHome(strings.TrimSpace(req.Dir))
+		made, err := s.tasks.Create(req)
+		if len(made) > 0 {
+			tmux.FastEscape(s.escMs) // the tmux server may have just started
+			s.rememberDir(made[0].Dir)
+			s.mon.Poke()
+		}
+		if err != nil {
+			if len(made) > 0 {
+				err = fmt.Errorf("派出了 %d 个，后面的失败了：%w", len(made), err)
+			}
+			return nil, err
+		}
+		return map[string]any{"tasks": made}, nil
+	}))
+	mux.HandleFunc("POST /api/tasks/{id}/finish", s.api(func(r *http.Request) (any, error) {
+		var body struct{ Clean bool }
+		if err := decode(r, &body); err != nil {
+			return nil, err
+		}
+		t, notes, err := s.tasks.Finish(r.PathValue("id"), body.Clean)
+		s.mon.Poke()
+		if err != nil {
+			return nil, err
+		}
+		if notes == nil {
+			notes = []string{}
+		}
+		return map[string]any{"task": t, "notes": notes}, nil
+	}))
+	mux.HandleFunc("DELETE /api/tasks/{id}", s.api(func(r *http.Request) (any, error) {
+		return nil, s.tasks.Delete(r.PathValue("id"))
 	}))
 
 	// Web Push (lock-screen notifications on a home-screen iPhone app)
@@ -748,6 +813,7 @@ func (s *server) state() map[string]any {
 		"foods":    pet.Foods,
 		"hats":     pet.Hats,
 		"dirs":     s.dirs(),
+		"tasks":    s.tasks.List(),
 		"hooks":    s.hooksInfo(),
 	}
 }
@@ -1032,6 +1098,16 @@ func pruneUploads(root string, maxAge time.Duration) {
 			os.Remove(dir)
 		}
 	}
+}
+
+// claudeConfigFile is Claude Code's own config (trusted directories):
+// $CLAUDE_CONFIG_DIR/.claude.json or ~/.claude.json.
+func claudeConfigFile() string {
+	if d := os.Getenv("CLAUDE_CONFIG_DIR"); d != "" {
+		return filepath.Join(d, ".claude.json")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".claude.json")
 }
 
 // ---- recent directories ----

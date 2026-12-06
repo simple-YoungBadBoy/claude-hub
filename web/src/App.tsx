@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, connectEvents, onUnauthorized, Unauthorized } from "./api";
-import type { HubState, MahjongView, PetState, PokerView, Session } from "./types";
+import type { HubState, MahjongView, PetState, PokerView, Session, Task } from "./types";
+import { liveTasks, projectOf, sessionProject } from "./tasks";
 import { chime, notify } from "./notify";
 import Login from "./components/Login";
 import Sidebar, { groupSessions } from "./components/Sidebar";
@@ -64,6 +65,7 @@ export default function App() {
   const [opened, setOpened] = useState<string[]>(() => (load<string | null>("active", null) ? [load("active", "")] : []));
   const fresh = useRef<{ name: string; at: number } | null>(null);
   const [newOpen, setNewOpen] = useState<false | { dir?: string }>(false);
+  const [compose, setCompose] = useState<{ dir: string; n: number }>({ dir: "", n: 0 }); // ⌘K "给 X 派任务"
   const [theme, setThemeState] = useState<Theme>(getTheme);
   const [dock, setDock] = useState<boolean>(() => load("dock", true)); // terminal beside other tabs on wide screens
   const [wide, setWide] = useState(() => matchMedia("(min-width: 1200px)").matches);
@@ -168,6 +170,9 @@ export default function App() {
         case "pet":
           setSt((s) => (s ? { ...s, pet: data as PetState } : s));
           break;
+        case "tasks":
+          setSt((s) => (s ? { ...s, tasks: data as Task[] } : s));
+          break;
         case "status": {
           const { name, from, to } = data as { name: string; from: string; to: string };
           const looking = document.visibilityState === "visible" && document.hasFocus() && viewRef.current.tab === "chat" && viewRef.current.active === name;
@@ -223,7 +228,7 @@ export default function App() {
   // The docked terminal shows the current session, or the one that needs
   // you most, without having to open it in the 对话 tab first.
   const dockWanted = wide && dock && tab !== "chat";
-  const dockName = !st ? null : active && st.sessions.some((s) => s.name === active) ? active : (groupSessions(st.sessions)[0]?.list[0]?.name ?? null);
+  const dockName = !st ? null : active && st.sessions.some((s) => s.name === active) ? active : (groupSessions(st.sessions, st.tasks)[0]?.list[0]?.name ?? null);
   useEffect(() => {
     if (!dockWanted || !dockName) return;
     if (active !== dockName) setActive(dockName);
@@ -287,7 +292,7 @@ export default function App() {
       if (e.altKey) return;
       // ⌘1–9 / Ctrl+1–9 on any system, as before
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && /^[1-9]$/.test(e.key)) {
-        const s = groupSessions(st.sessions).flatMap((g) => g.list)[Number(e.key) - 1];
+        const s = groupSessions(st.sessions, st.tasks).flatMap((g) => g.list)[Number(e.key) - 1];
         if (!s) return;
         e.preventDefault();
         open(s.name);
@@ -327,7 +332,7 @@ export default function App() {
   const paletteItems = useMemo<PaletteItem[]>(() => {
     if (!st || !pal) return [];
     const items: PaletteItem[] = [];
-    const ordered = groupSessions(st.sessions).flatMap((g) => g.list);
+    const ordered = groupSessions(st.sessions, st.tasks).flatMap((g) => g.list);
     const keyOf = new Map(ordered.map((s, i) => [s.name, i + 1]));
     // the ones that need you first, then the unread ones, then most recently used
     const urgent = (s: Session) => (s.status === "waiting" || s.status === "error" ? 0 : s.claude && s.unread ? 1 : 2);
@@ -353,6 +358,22 @@ export default function App() {
     for (const d of st.dirs.slice(0, 12)) {
       items.push({ id: "new:" + d, group: "新建", icon: "📁", label: `在 ${d.split("/").filter(Boolean).pop() || d} 里新开对话`, sub: d, run: () => setNewOpen({ dir: d }) });
     }
+    const projects: string[] = [];
+    for (const d of [...st.sessions.filter((x) => x.claude).map((x) => sessionProject(x, liveTasks(st.tasks))), ...st.dirs.map(projectOf)]) if (!projects.includes(d)) projects.push(d);
+    for (const d of projects.slice(0, 12)) {
+      items.push({
+        id: "task:" + d,
+        group: "派任务",
+        icon: "🧩",
+        label: `给 ${d.split("/").filter(Boolean).pop() || d} 派任务`,
+        sub: `${d} · 一段一个需求，各开一个 Claude`,
+        run: () => {
+          setTab("board");
+          setDrawer(false);
+          setCompose({ dir: d, n: Date.now() });
+        },
+      });
+    }
     (Object.keys(TAB_NAMES) as Tab[]).forEach((t) => items.push({ id: "tab:" + t, group: "页面", icon: { board: "🗂️", chat: "💬", poker: "🃏", mahjong: "🀄", pet: "🐾", usage: "📊" }[t], label: `打开${t === "pet" ? st.pet.name : TAB_NAMES[t]}`, run: () => setTab(t) }));
     items.push(
       { id: "theme", group: "设置", icon: theme === "light" ? "🌙" : "☀️", label: theme === "light" ? "换成深色" : "换成浅色（纸张）", run: toggleTheme },
@@ -369,6 +390,9 @@ export default function App() {
   if (auth === "need") return <Login onDone={() => setAuth("checking")} />;
   if (!st) return <div className="splash">{auth === "checking" ? "连接中…" : online ? "加载中…" : "连不上服务器，重试中…"}</div>;
 
+  // the project of the session last looked at: where a new task most likely goes
+  const lastSeen = recent.map((n) => st.sessions.find((x) => x.name === n && x.claude)).find(Boolean);
+  const lastProject = lastSeen ? sessionProject(lastSeen, liveTasks(st.tasks)) : "";
   const anyWorking = st.sessions.some((s) => s.status === "working");
   const petSignals = { working: anyWorking, waiting: st.sessions.some((s) => s.status === "waiting"), error: st.sessions.some((s) => s.status === "error") };
   const docked = dockWanted && !!active && opened.includes(active);
@@ -396,6 +420,7 @@ export default function App() {
         </button>
         <Sidebar
           sessions={st.sessions}
+          tasks={st.tasks}
           hooks={st.hooks}
           onToast={toast}
           active={tab === "chat" ? active : null}
@@ -520,7 +545,18 @@ export default function App() {
             )}
           </div>
           <Suspense fallback={<div className="splash page-loading">加载中…</div>}>
-            {tab === "board" && <Board sessions={st.sessions} onOpen={open} onNew={() => setNewOpen({})} onToast={toast} />}
+            {tab === "board" && (
+              <Board
+                sessions={st.sessions}
+                tasks={st.tasks ?? []}
+                dirs={st.dirs}
+                composeDir={compose.n ? compose.dir : lastProject}
+                composeFocus={compose.n}
+                onOpen={open}
+                onNew={() => setNewOpen({})}
+                onToast={toast}
+              />
+            )}
             {tab === "usage" && <Usage onToast={toast} />}
             {tab === "poker" && <Poker v={st.poker} onToast={toast} />}
             {tab === "mahjong" && <Mahjong v={st.mahjong} onToast={toast} />}

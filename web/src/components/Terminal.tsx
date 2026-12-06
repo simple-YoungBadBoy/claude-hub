@@ -13,6 +13,7 @@ import PromptCard from "./PromptCard";
 import { clearField } from "./SessionBits";
 import { shrinkImage } from "../shrink";
 import type { InspectTab } from "./Inspector";
+import { onInspect, takeInspect } from "../tasks";
 
 // the inspector (and its markdown renderer) loads on first use
 const Inspector = lazy(() => import("./Inspector"));
@@ -262,6 +263,15 @@ export default function Terminal({ session, info, visible, docked, onToast, onPa
   toastRef.current = onToast;
   const [insp, setInsp] = useState<InspectTab | null>(null);
   const [inspFile, setInspFile] = useState<{ path: string; n: number }>();
+  // 看改动 on a task card: open on the tab it asked for
+  useEffect(() => {
+    const apply = () => {
+      const t = takeInspect(session);
+      if (t) setInsp(t);
+    };
+    apply();
+    return onInspect((name) => name === session && apply());
+  }, [session]);
   const openFile = useRef((path: string) => {
     setInspFile((f) => ({ path, n: (f?.n ?? 0) + 1 }));
     setInsp("files");
