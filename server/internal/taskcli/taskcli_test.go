@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -26,10 +27,14 @@ type fakeHub struct {
 	onWait  func(n int)
 	down    int // answer this many requests with 502 first
 	srv     *httptest.Server
+	caller  map[string]bool   // what /api/tasks/caller and replies say
+	prompts map[string]any    // task id → open choice
+	answers map[string]string // task id → key answered
+	told    []string          // id:rev of each ack
 }
 
 func newHub(t *testing.T, tasks ...task.Task) *fakeHub {
-	h := &fakeHub{tasks: tasks, sent: map[string]string{}, asks: map[string]string{}}
+	h := &fakeHub{tasks: tasks, sent: map[string]string{}, asks: map[string]string{}, caller: map[string]bool{}, prompts: map[string]any{}, answers: map[string]string{}}
 	h.srv = httptest.NewServer(http.HandlerFunc(h.serve))
 	t.Cleanup(h.srv.Close)
 	return h
@@ -72,6 +77,50 @@ func (h *fakeHub) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		reply(map[string]any{"done": task.WaitDone(states, q.Get("any") == "1"), "tasks": list, "asks": h.asks})
+	case r.Method == "GET" && p == "/api/tasks/next":
+		q := r.URL.Query()
+		h.waits = append(h.waits, q.Encode())
+		if h.onWait != nil {
+			h.onWait(len(h.waits))
+		}
+		pending, live := []task.Task{}, 0
+		for i := range h.tasks {
+			t := &h.tasks[i]
+			switch {
+			case t.Pending():
+				pending = append(pending, *t)
+			case t.Live():
+				live++
+			}
+		}
+		reply(map[string]any{"done": len(pending) > 0 || live == 0, "tasks": pending, "asks": h.asks, "prompts": h.prompts, "live": live})
+	case r.Method == "POST" && p == "/api/tasks/told":
+		var b struct {
+			Pane string
+			Acks []task.Ack
+		}
+		json.NewDecoder(r.Body).Decode(&b)
+		for _, a := range b.Acks {
+			h.told = append(h.told, a.ID+":"+strconv.Itoa(a.Rev))
+			for i := range h.tasks {
+				if h.tasks[i].ID == a.ID && a.Rev > h.tasks[i].Told && a.Rev <= h.tasks[i].Rev {
+					h.tasks[i].Told = a.Rev
+				}
+			}
+		}
+		reply(map[string]int{"told": len(b.Acks)})
+	case r.Method == "GET" && p == "/api/tasks/caller":
+		reply(h.caller)
+	case r.Method == "POST" && strings.HasSuffix(p, "/answer"):
+		var b struct{ Key, Pane string }
+		json.NewDecoder(r.Body).Decode(&b)
+		id := strings.TrimSuffix(strings.TrimPrefix(p, "/api/tasks/"), "/answer")
+		if h.prompts[id] == nil {
+			fail("任务 " + id + " 的 worker 现在没有在等选择题（工作中）")
+			return
+		}
+		h.answers[id] = b.Key
+		reply(map[string]any{"label": "Yes", "caller": h.caller})
 	case r.Method == "POST" && p == "/api/tasks":
 		h.created = nil
 		json.NewDecoder(r.Body).Decode(&h.created)
@@ -80,7 +129,7 @@ func (h *fakeHub) serve(w http.ResponseWriter, r *http.Request) {
 		for i, x := range texts {
 			made = append(made, task.Task{ID: "new000000" + string(rune('a'+i)), Dir: h.created["dir"].(string), Title: task.Title(x.(string)), Session: "cc-w" + string(rune('a'+i)), Branch: "worktree-w", Parent: "cc-main", State: task.Starting})
 		}
-		reply(map[string]any{"tasks": made})
+		reply(map[string]any{"tasks": made, "caller": h.caller})
 	case r.Method == "POST" && strings.HasPrefix(p, "/api/sessions/") && strings.HasSuffix(p, "/send"):
 		var b struct{ Text string }
 		json.NewDecoder(r.Body).Decode(&b)
@@ -221,13 +270,14 @@ func TestUsageErrors(t *testing.T) {
 	for _, args := range [][]string{
 		{"new"}, {"new", "   "}, {"new", "--bogus", "x"}, {"new", "-", "--file", "-"},
 		{"show"}, {"wait"}, {"send", "abc"}, {"finish"}, {"list", "extra"}, {"nope"}, {},
+		{"next", "abc"}, {"answer", "abc"}, {"answer", "abc", "x"}, {"answer", "abc", "10"},
 	} {
 		code, out, errOut, _ := run(t, h, "", args...)
 		if code != exitUsage || errOut == "" || out != "" {
 			t.Errorf("%q: exit %d, out %q, err %q", args, code, out, errOut)
 		}
 	}
-	for _, sub := range []string{"", "new", "list", "show", "wait", "send", "finish"} {
+	for _, sub := range []string{"", "new", "list", "show", "wait", "next", "send", "answer", "finish"} {
 		args := []string{"--help"}
 		if sub != "" {
 			args = []string{sub, "--help"}
@@ -406,5 +456,131 @@ func TestFinish(t *testing.T) {
 	}
 	if code, out, _, _ := run(t, h, "", "finish", "--keep", "locked"); code != 0 || !strings.Contains(out, "worktree 和分支留着") {
 		t.Errorf("keep: %d %s", code, out)
+	}
+}
+
+// The inbox of a main conversation: one task done, one asking; printed,
+// then acknowledged, so a second next doesn't report them again.
+func TestNext(t *testing.T) {
+	h := newHub(t,
+		task.Task{ID: "aaa0000001", Title: "A", Session: "wa", Parent: "cc-lead", Branch: "worktree-a", WorktreePath: "/r/.claude/worktrees/a", State: task.Working, Git: &task.Facts{Exists: true, Ahead: 1}},
+		task.Task{ID: "bbb0000002", Title: "B", Session: "wb", Parent: "cc-lead", State: task.Working},
+		task.Task{ID: "ccc0000003", Title: "C", Session: "wc", Parent: "cc-lead", State: task.Working},
+	)
+	h.prompts["bbb0000002"] = map[string]any{"question": "Do you want to proceed?", "options": []map[string]string{{"key": "1", "label": "Yes"}, {"key": "2", "label": "No"}}}
+	h.asks["bbb0000002"] = "Do you want to proceed?"
+	h.onWait = func(n int) {
+		if n == 2 {
+			h.tasks[0].State, h.tasks[0].Rev, h.tasks[0].Last = task.Review, 1, "A 做完了"
+			h.tasks[1].State, h.tasks[1].Rev = task.Waiting, 1
+		}
+	}
+	code, out, _, _ := run(t, h, "", "next")
+	if code != 0 || len(h.waits) != 2 {
+		t.Fatalf("exit %d after %d polls:\n%s", code, len(h.waits), out)
+	}
+	for _, want := range []string{"2 个任务有结果了", "aaa0000001 · 做完了 · A", "分支 worktree-a · 改了 0 个文件 · 领先 1 个提交", "worktree /r/.claude/worktrees/a", "A 做完了",
+		"bbb0000002 · 在问问题 · B", "问题：Do you want to proceed?", "1. Yes", "2. No", "/opt/hub/bin/claude-hub task answer bbb0000002 编号",
+		"还有 1 个任务没出结果", "run_in_background 运行 /opt/hub/bin/claude-hub task next"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("lacks %q:\n%s", want, out)
+		}
+	}
+	if !strings.Contains(h.waits[0], "pane=%255") || strings.Join(h.told, ",") != "aaa0000001:1,bbb0000002:1" {
+		t.Errorf("query %s, told %v", h.waits[0], h.told)
+	}
+	// the second next does not report them again: it waits for C
+	h.waits, h.onWait = nil, func(n int) {
+		if n == 3 {
+			h.tasks[2].State, h.tasks[2].Rev = task.Ended, 1
+		}
+	}
+	code, out, _, _ = run(t, h, "", "next")
+	if code != 0 || len(h.waits) != 3 || strings.Contains(out, "aaa0000001") || !strings.Contains(out, "ccc0000003 · 已结束 · C") {
+		t.Fatalf("second next: exit %d, %d polls:\n%s", code, len(h.waits), out)
+	}
+	// B still asks (told): live, so this one would wait; answered and done, nothing is left
+	h.tasks[1].State, h.tasks[1].Rev = task.Review, 2
+	code, out, _, _ = run(t, h, "", "next")
+	if code != 0 || !strings.Contains(out, "bbb0000002 · 做完了") || !strings.Contains(out, "没有别的任务在做了") {
+		t.Fatalf("third: %d\n%s", code, out)
+	}
+	// nothing live: exits at once, says so
+	h.waits = nil
+	code, out, _, _ = run(t, h, "", "next")
+	if code != 0 || len(h.waits) != 1 || !strings.Contains(out, "没有在做的任务") {
+		t.Fatalf("nothing live: %d, %d polls\n%s", code, len(h.waits), out)
+	}
+}
+
+func TestNextNeedsAPaneAndTimesOut(t *testing.T) {
+	h := newHub(t, task.Task{ID: "aaa0000001", Session: "wa", Parent: "cc-lead", State: task.Working})
+	var o, e bytes.Buffer
+	c := &CLI{URL: h.srv.URL, Token: "tok", Out: &o, Err: &e}
+	if code := c.Run([]string{"next"}); code != exitUsage || !strings.Contains(e.String(), "task wait ID") {
+		t.Fatalf("outside tmux: %d %s", code, e.String())
+	}
+	code, out, _, _ := run(t, h, "", "next", "--timeout", "1m")
+	if code != exitTimeout || !strings.Contains(out, "还没有任务出结果") || len(h.told) != 0 {
+		t.Fatalf("timeout: %d\n%s", code, out)
+	}
+	// the hub restarting in the middle
+	h.waits = nil
+	h.onWait = func(n int) {
+		if n == 1 {
+			h.down = 2
+			h.tasks[0].State, h.tasks[0].Rev = task.Review, 1
+		}
+	}
+	code, out, errOut, _ := run(t, h, "", "next")
+	if code != 0 || !strings.Contains(out, "做完了") || !strings.Contains(errOut, "重试") || strings.Join(h.told, ",") != "aaa0000001:1" {
+		t.Fatalf("restart: %d\nout %s\nerr %s\ntold %v", code, out, errOut, h.told)
+	}
+}
+
+func TestAnswer(t *testing.T) {
+	h := newHub(t,
+		task.Task{ID: "aaa0000001", Session: "wa", State: task.Waiting},
+		task.Task{ID: "bbb0000002", Session: "wb", State: task.Working},
+	)
+	h.prompts["aaa0000001"] = map[string]any{"question": "?"}
+	code, out, _, _ := run(t, h, "", "answer", "aaa", "1")
+	if code != 0 || h.answers["aaa0000001"] != "1" || !strings.Contains(out, "选了 1（Yes）") || !strings.Contains(out, "task wait aaa0000001") {
+		t.Fatalf("answer: %d %v\n%s", code, h.answers, out)
+	}
+	code, _, errOut, _ := run(t, h, "", "answer", "bbb", "1")
+	if code != exitErr || !strings.Contains(errOut, "没有在等选择题") {
+		t.Fatalf("not asking: %d %s", code, errOut)
+	}
+	// a main conversation is told the next step instead
+	h.caller["lead"] = true
+	_, out, _, _ = run(t, h, "", "answer", "aaa", "2")
+	if !strings.Contains(out, "task next") || strings.Contains(out, "task wait") {
+		t.Fatalf("lead: %s", out)
+	}
+}
+
+// After new / send, a main conversation is told to start task next, or that
+// one is already waiting; others get task wait as before.
+func TestLeadNextStep(t *testing.T) {
+	h := newHub(t, task.Task{ID: "aaa0000001", Session: "wa", State: task.Review})
+	h.caller["lead"] = true
+	_, out, _, _ := run(t, h, "", "new", "做个东西")
+	if !strings.Contains(out, "run_in_background 运行下面这条命令") || !strings.Contains(out, "/opt/hub/bin/claude-hub task next") || strings.Contains(out, "task wait") {
+		t.Errorf("lead, no waiter:\n%s", out)
+	}
+	h.caller["waiting"] = true
+	_, out, _, _ = run(t, h, "", "new", "做个东西")
+	if !strings.Contains(out, "后台已经有一个 task next 在等") || strings.Contains(out, "task wait") {
+		t.Errorf("lead, waiter attached:\n%s", out)
+	}
+	_, out, _, _ = run(t, h, "", "send", "aaa", "再改改")
+	if !strings.Contains(out, "已发给任务 aaa0000001") || !strings.Contains(out, "后台已经有一个 task next 在等") {
+		t.Errorf("send, lead:\n%s", out)
+	}
+	h.caller = map[string]bool{}
+	_, out, _, _ = run(t, h, "", "send", "aaa", "再改改")
+	if !strings.Contains(out, "task wait aaa0000001") {
+		t.Errorf("send, not a lead:\n%s", out)
 	}
 }

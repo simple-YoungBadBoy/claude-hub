@@ -5,7 +5,7 @@ import { childrenLine, childTasks, gitLine, liveTasks, notCleanWhy, projectOf, r
 import { openPreview } from "../preview";
 import type { Preview, Session, Task } from "../types";
 import PromptCard from "./PromptCard";
-import { age, base, clearField, ContextBar, largeContextText, shortPath, statusText } from "./SessionBits";
+import { age, base, clearField, ContextBar, doingText, largeContextText, shortPath } from "./SessionBits";
 import TaskComposer from "./TaskComposer";
 
 // 总览: every Claude session as a card. Answer its question and send it a
@@ -191,7 +191,8 @@ function Card({ s, task, kids, live, previews, onOpen, onToast }: CardProps) {
       <div className="board-card-head" onClick={() => onOpen(s.name)} title="打开这个会话的终端">
         <span className={`dot ${s.status}`} />
         {task && <span className="task-mark">任务</span>}
-        <span className="board-status">{state || s.activity || statusText[s.status]}</span>
+        {s.lead && <span className="lead-mark">主对话</span>}
+        <span className="board-status">{state || doingText(s)}</span>
         {s.unread && <span className="board-unread">未读</span>}
         <span className="spacer" />
         {t && <span className="muted small board-when">{t}</span>}

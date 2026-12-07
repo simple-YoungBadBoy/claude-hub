@@ -31,6 +31,7 @@ type Session struct {
 	Context  *Context `json:"context,omitempty"`
 	Hooked   bool     `json:"hooked"`            // status comes from Claude Code hooks
 	Hub      bool     `json:"hub"`               // created from the hub (tmux option @claudehub)
+	Lead     bool     `json:"lead,omitempty"`    // a main conversation (tmux option @claudehub_lead)
 	Prompt   *Prompt  `json:"prompt,omitempty"`  // open numbered choice while waiting
 	Summary  *Summary `json:"summary,omitempty"` // what the conversation is about
 	BusyAt   int64    `json:"busyAt,omitempty"`  // unix seconds the current turn started (0 if unknown)
@@ -104,7 +105,7 @@ func List() ([]Session, error) {
 // active ones that List reports).
 func listAll() ([]Session, map[string]bool, error) {
 	allPanes := map[string]bool{}
-	out, err := run("list-sessions", "-F", "#{session_name}\t#{session_created}\t#{session_attached}\t#{@claudehub}")
+	out, err := run("list-sessions", "-F", "#{session_name}\t#{session_created}\t#{session_attached}\t#{@claudehub}\t#{@claudehub_lead}")
 	if err != nil {
 		if strings.Contains(err.Error(), "no server running") || strings.Contains(err.Error(), "No such file") {
 			return []Session{}, allPanes, nil
@@ -120,7 +121,7 @@ func listAll() ([]Session, map[string]bool, error) {
 		}
 		c, _ := strconv.ParseInt(f[1], 10, 64)
 		a, _ := strconv.Atoi(f[2])
-		list = append(list, Session{Name: f[0], Created: c, Attached: a, Hub: len(f) > 3 && f[3] == "1"})
+		list = append(list, Session{Name: f[0], Created: c, Attached: a, Hub: len(f) > 3 && f[3] == "1", Lead: len(f) > 4 && f[4] == "1"})
 	}
 	for i := range list {
 		byName[list[i].Name] = &list[i]
@@ -197,9 +198,19 @@ func Create(name, dir, command string) (string, error) {
 	return CreateArgv(name, dir, []string{command})
 }
 
+// CreateLead is Create for a main conversation: the session is marked as
+// one (tmux option @claudehub_lead), which survives hub restarts.
+func CreateLead(name, dir, command string) (string, error) {
+	return create(name, dir, []string{command}, true)
+}
+
 // CreateArgv is Create with the pane's program given as an argument vector:
 // with more than one element tmux runs it directly, without a shell.
 func CreateArgv(name, dir string, argv []string) (string, error) {
+	return create(name, dir, argv, false)
+}
+
+func create(name, dir string, argv []string, lead bool) (string, error) {
 	if len(argv) == 0 {
 		return "", errors.New("no command")
 	}
@@ -228,6 +239,9 @@ func CreateArgv(name, dir string, argv []string) (string, error) {
 	// so the list shows it as a Claude session before claude has started
 	args := append([]string{"new-session", "-d", "-s", final, "-c", dir, "-x", "160", "-y", "45"}, argv...)
 	args = append(args, ";", "set-option", "@claudehub", "1")
+	if lead {
+		args = append(args, ";", "set-option", "@claudehub_lead", "1")
+	}
 	if err := newSession(args); err != nil {
 		return "", err
 	}

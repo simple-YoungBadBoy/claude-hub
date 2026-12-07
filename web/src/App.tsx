@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { api, connectEvents, onUnauthorized, Unauthorized } from "./api";
 import type { HubState, LimitState, MahjongView, PetState, PokerView, Preview, Session, Task, UpgradeStatus } from "./types";
 import { LIMIT_WARN, live, pctText, resetText } from "./limits";
-import { liveTasks, projectOf, sessionProject } from "./tasks";
+import { childTasks, liveTasks, projectOf, sessionProject } from "./tasks";
 import { chime, notify } from "./notify";
 import Login from "./components/Login";
 import Sidebar, { groupSessions } from "./components/Sidebar";
@@ -609,6 +609,8 @@ export default function App() {
                 key={n}
                 session={n}
                 info={st.sessions.find((x) => x.name === n)}
+                kids={childTasks(st.tasks, n)}
+                onOpen={open}
                 previews={st.previews ?? []}
                 visible={(tab === "chat" || docked) && active === n}
                 docked={docked}

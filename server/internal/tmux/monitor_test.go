@@ -3,6 +3,7 @@ package tmux
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -185,5 +186,92 @@ func TestWaitTasksKeepsSessionWorking(t *testing.T) {
 	}
 	if len(m.waits) != 0 {
 		t.Fatalf("expired wait kept: %v", m.waits)
+	}
+}
+
+// A main conversation that waits on its tasks is free: idle with the
+// counts as its activity, and its turn ends as any reply does (unread, one
+// working → idle). The hub's wait is not background work of its.
+func TestLeadWaitingOnTasksIsIdle(t *testing.T) {
+	privateServer(t)
+	name, err := CreateLead("lead", t.TempDir(), "sleep 60")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := Create("plain", t.TempDir(), "sleep 60")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewMonitor()
+	m.Hooks = NewHookTracker()
+	clock := time.Now()
+	m.now = func() time.Time { return clock }
+	m.Hooks.now = func() time.Time { return clock }
+	var trs []string
+	m.OnTransition = func(n, from, to string) {
+		if n == name {
+			trs = append(trs, from+">"+to)
+		}
+	}
+	get := func(n string) Session {
+		m.poll()
+		for _, s := range m.Sessions() {
+			if s.Name == n {
+				return s
+			}
+		}
+		t.Fatal("session not listed")
+		return Session{}
+	}
+	s := get(name)
+	if !s.Lead || get(plain).Lead {
+		t.Fatalf("lead flag: %+v", s)
+	}
+	pane := s.PaneID
+	m.Hooks.Apply(HookEvent{Pane: pane, Event: "UserPromptSubmit", Session: "x"})
+	if s := get(name); s.Status != "working" {
+		t.Fatalf("turn: %q", s.Status)
+	}
+	// it dispatched, started `task next` in the background and ended its turn
+	release := m.WaitTasks(pane, "等任务：2 个任务在做")
+	if s := get(name); s.Status != "working" || s.Activity == "2 个任务在做" {
+		t.Fatalf("still in its turn: %q %q", s.Status, s.Activity)
+	}
+	m.Hooks.Apply(HookEvent{Pane: pane, Event: "Stop", BgShells: []string{"b1"}})
+	s = get(name)
+	if s.Status != "idle" || s.Activity != "2 个任务在做" || !s.Unread || s.DoneAt == 0 {
+		t.Fatalf("after the turn: %+v", s)
+	}
+	// between two polls of the client it stays so; hours later too
+	release2 := m.WaitTasks(pane, "等任务：1 个任务在做，1 个待验收")
+	release()
+	clock = clock.Add(ShellWait + time.Hour)
+	if s := get(name); s.Status != "idle" || s.Activity != "1 个任务在做，1 个待验收" {
+		t.Fatalf("later: %q %q", s.Status, s.Activity)
+	}
+	if m.Waiters(pane) != 1 {
+		t.Fatalf("waiters %d", m.Waiters(pane))
+	}
+	// a result: the answer ends the wait, Claude Code wakes the session
+	m.EndWait(pane)
+	release2()
+	if m.Waiters(pane) != 0 {
+		t.Fatal("an ended wait still counts as attached")
+	}
+	m.Hooks.Apply(HookEvent{Pane: pane, Event: "UserPromptSubmit", Session: "x"})
+	if s := get(name); s.Status != "working" {
+		t.Fatalf("woken: %q", s.Status)
+	}
+	m.Hooks.Apply(HookEvent{Pane: pane, Event: "Stop"})
+	get(name)
+	// a gone pane's finished wait is dropped: tmux may hand its id out again
+	m.WaitTasks("%9999", "等任务：1 个在做")()
+	get(name)
+	if m.Waiters("%9999") != 0 || m.waits["%9999"] != nil {
+		t.Fatal("a vanished pane's wait kept")
+	}
+	want := []string{"idle>working", "working>idle", "idle>working", "working>idle"}
+	if strings.Join(trs, ",") != strings.Join(want, ",") {
+		t.Fatalf("transitions %v, want %v", trs, want)
 	}
 }

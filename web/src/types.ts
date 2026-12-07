@@ -15,6 +15,7 @@ export type Session = {
   busyAt?: number; // unix seconds the current turn started
   doneAt: number; // unix seconds of the last finished turn, 0 if never
   unread: boolean; // finished since the user last looked at it
+  lead?: boolean; // a main conversation: dispatches tasks, verifies, reports
 };
 
 export type Player = {

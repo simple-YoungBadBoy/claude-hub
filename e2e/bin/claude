@@ -26,12 +26,18 @@ record() {
   start=$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20)
   printf '{"pid":%d,"sessionId":"%s","cwd":"%s","procStart":"%s"}' $$ "$id" "$cwd" "$start" > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
 }
-# The arguments the hub passes, as the real CLI reads them.
+# The arguments the hub passes, as the real CLI reads them; recorded
+# (NUL-separated, per pane) for the e2e to look at.
+mkdir -p "$CLAUDE_HUB_DATA/fake-argv"
+printf '%s\0' "$@" > "$CLAUDE_HUB_DATA/fake-argv/${TMUX_PANE#%}"
 wt="" prompt=""
 while (($#)); do
   case $1 in
   --worktree | -w) wt=$2; shift 2 ;;
-  --model | --resume) shift 2 ;;
+  --model | --resume | --append-system-prompt) shift 2 ;;
+  --allowedTools) # variadic: every word up to the next option
+    shift
+    while (($#)) && [[ $1 != --* ]]; do shift; done ;;
   --*) shift ;;
   *) prompt=$1; shift ;;
   esac
@@ -52,6 +58,13 @@ fi
 echo "fake claude ready"
 if [[ -n $prompt ]]; then             # a prompt on the command line is submitted at once
   printf 'task: %s\n' "$prompt"
+  if [[ $prompt == *choose* ]]; then  # a question first, answered on its number key
+    sleep 2                           # after a moment, as a real one would
+    printf '%s\n' "────────────────────" " Which format?" " Do you want to use CSV?" " ❯ 1. Yes, CSV" "   2. No, JSON" "" " Esc to cancel"
+    IFS= read -r -n1 answer
+    clear
+    echo "answered: $answer"
+  fi
   echo "✻ Working… (esc to interrupt)"
   sleep 3
   if [[ $prompt == *slow* ]]; then sleep 9; fi   # long enough to watch a wait

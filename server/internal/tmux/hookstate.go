@@ -72,6 +72,11 @@ type paneState struct {
 	bgAgents int
 	bgShells []string
 	shellAt  map[string]time.Time // when each shell was first reported
+	// hubShells: how many of the background shells are waits the hub
+	// itself is answering (`claude-hub task next`/`wait` of a main
+	// conversation), set by the monitor on every poll. They are no work to
+	// wait for: the hub wakes the session when a task has a result.
+	hubShells int
 }
 
 // HookTracker keeps per-pane state from hook events.
@@ -214,6 +219,10 @@ func (h *HookTracker) waitsFor(p *paneState, now time.Time) string {
 			shells++
 		}
 	}
+	// Stop reports only ids, not which is the hub's wait: of all reported
+	// shells, those beyond the hub's are other work (still counted only
+	// within ShellWait)
+	shells = min(shells, max(len(p.bgShells)-p.hubShells, 0))
 	var parts []string
 	if agents > 0 {
 		parts = append(parts, strconv.Itoa(agents)+" 个子代理")
@@ -242,12 +251,19 @@ func (h *HookTracker) prune(alive map[string]bool, listedAt time.Time) {
 // resolve combines hook state with what the screen shows. ok=false means no
 // hook information for this pane: fall back to the screen alone.
 func (h *HookTracker) resolve(pane, screen string) (status, detail string, ctx *Context, ok bool) {
+	return h.resolveWith(pane, screen, 0)
+}
+
+// resolveWith is resolve where hubShells of the pane's background shells
+// are the hub's own waits (see paneState.hubShells).
+func (h *HookTracker) resolveWith(pane, screen string, hubShells int) (status, detail string, ctx *Context, ok bool) {
 	h.mu.Lock()
 	p := h.panes[pane]
 	if p == nil || !p.sawHooks {
 		h.mu.Unlock()
 		return "", "", nil, false
 	}
+	p.hubShells = hubShells
 	st := p.state
 	now := h.now()
 	switch {

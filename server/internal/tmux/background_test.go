@@ -16,6 +16,7 @@ type bgRig struct {
 	act    string
 	done   int // working → idle changes: the "finished" sound
 	trs    []string
+	hub    int // background shells that are the hub's own waits
 }
 
 func newBgRig(t *testing.T) *bgRig {
@@ -33,7 +34,7 @@ func (r *bgRig) apply(e HookEvent) {
 func (r *bgRig) poll(screen string, n int, d time.Duration) {
 	for i := 0; i < n; i++ {
 		r.clock = r.clock.Add(d)
-		st, act, _, ok := r.h.resolve("%1", screen)
+		st, act, _, ok := r.h.resolveWith("%1", screen, r.hub)
 		if !ok {
 			r.t.Fatal("hooked pane not resolved")
 		}
@@ -237,6 +238,52 @@ func TestBackgroundAfterRestart(t *testing.T) {
 	r.apply(HookEvent{Event: "Stop"})
 	r.poll("idle", 1, time.Second)
 	if r.done != 1 || len(r.trs) != 1 {
+		t.Fatalf("finished %d times: %v", r.done, r.trs)
+	}
+}
+
+// A main conversation's turn ends with the hub's own `task next` in the
+// background: no work to wait for, so it is idle at once (one finish);
+// another background command of its still counts, and so do subagents.
+func TestHubWaitIsNoBackgroundWork(t *testing.T) {
+	r := newBgRig(t)
+	r.hub = 1
+	r.apply(HookEvent{Event: "UserPromptSubmit"})
+	r.poll("working", 1, time.Second)
+	r.apply(HookEvent{Event: "Stop", BgShells: []string{"next"}})
+	r.poll("idle", 1, time.Second)
+	r.want("idle", "")
+	if r.done != 1 {
+		t.Fatalf("finished %d times: %v", r.done, r.trs)
+	}
+
+	// woken by a result; this time it also starts a dev server
+	r.apply(HookEvent{Event: "UserPromptSubmit"})
+	r.poll("working", 1, time.Second)
+	r.apply(HookEvent{Event: "Stop", BgShells: []string{"next", "server"}})
+	r.poll("idle", 3, 2*time.Second)
+	r.want("working", "等后台任务：1 个命令")
+	r.poll("idle", 1, ShellWait)
+	r.want("idle", "")
+
+	// a subagent still counts
+	r.apply(HookEvent{Event: "UserPromptSubmit"})
+	r.poll("working", 1, time.Second)
+	r.apply(HookEvent{Event: "Stop", BgAgents: 1, BgShells: []string{"next"}})
+	r.poll("idle", 3, 2*time.Second)
+	r.want("working", "等后台任务：1 个子代理")
+
+	// the wait the hub reported Stop before it attached: idle once it is
+	r = newBgRig(t)
+	r.apply(HookEvent{Event: "UserPromptSubmit"})
+	r.poll("working", 1, time.Second)
+	r.apply(HookEvent{Event: "Stop", BgShells: []string{"next"}})
+	r.poll("idle", 1, time.Second)
+	r.want("working", "1 个命令")
+	r.hub = 1
+	r.poll("idle", 1, time.Second)
+	r.want("idle", "")
+	if r.done != 1 {
 		t.Fatalf("finished %d times: %v", r.done, r.trs)
 	}
 }

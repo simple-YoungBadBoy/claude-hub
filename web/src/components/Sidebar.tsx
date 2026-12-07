@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { liveTasks, nestByParent, sessionProject } from "../tasks";
 import type { HubState, Session, Task } from "../types";
 import PushToggle from "./PushToggle";
-import { age, base, ContextBar, shortPath, statusText } from "./SessionBits";
+import { age, base, ContextBar, doingText, shortPath } from "./SessionBits";
 
 type Props = {
   sessions: Session[];
@@ -33,9 +33,12 @@ export function groupSessions(sessions: Session[], tasks?: Task[]) {
   const order = (a: Session, b: Session) => rank[a.status] - rank[b.status] || b.created - a.created;
   const groups = [...by.entries()].map(([dir, list]) => {
     const sorted = list.sort(order);
-    // a task sits under the session that dispatched it
-    const nested = nestByParent(sorted, byName);
-    return { dir, top: sorted[0], list: nested.map((x) => x.s), depth: new Map(nested.map((x) => [x.s.name, x.depth])) };
+    // the group's place is its most urgent session's; within it a main
+    // conversation comes first, and a task sits under the session that
+    // dispatched it
+    const top = sorted[0];
+    const nested = nestByParent([...sorted].sort((a, b) => Number(!!b.lead) - Number(!!a.lead)), byName);
+    return { dir, top, list: nested.map((x) => x.s), depth: new Map(nested.map((x) => [x.s.name, x.depth])) };
   });
   return groups.sort((a, b) => order(a.top, b.top));
 }
@@ -80,6 +83,11 @@ export default function Sidebar(p: Props) {
           />
         ) : (
           <div className="session-name" onDoubleClick={() => setEditing(s.name)}>
+            {s.lead && (
+              <span className="lead-mark" title="主对话：确认需求、派任务、验收、汇报">
+                主对话
+              </span>
+            )}
             {s.name}
             {s.claude && s.unread && <span className="unread-dot" title="做完了，你还没看" />}
           </div>
@@ -100,7 +108,7 @@ export default function Sidebar(p: Props) {
         <div className="session-sub" title={s.activity || undefined}>
           {s.claude ? (
             <>
-              {s.activity || statusText[s.status]} · ⏱ {age(s.created)}
+              {doingText(s)} · ⏱ {age(s.created)}
               {(keyOf.get(s.name) ?? 99) <= 9 && <kbd className="desktop-only">⌘{keyOf.get(s.name)}</kbd>}
             </>
           ) : (

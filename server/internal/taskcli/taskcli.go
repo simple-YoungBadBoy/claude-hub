@@ -115,6 +115,10 @@ func (c *CLI) Run(args []string) int {
 		err = c.cmdShow(rest)
 	case "wait":
 		err = c.cmdWait(rest)
+	case "next":
+		err = c.cmdNext(rest)
+	case "answer":
+		err = c.cmdAnswer(rest)
 	case "send":
 		err = c.cmdSend(rest)
 	case "finish":
@@ -362,12 +366,7 @@ func (c *CLI) printJSON(v any) error {
 	return err
 }
 
-func shellArg(s string) string {
-	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./:%") == "" {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
+func shellArg(s string) string { return task.ShellArg(s) }
 
 // ---- new ----
 
@@ -438,7 +437,10 @@ func (c *CLI) cmdNew(args []string) error {
 	if p := c.pane(); p != "" {
 		req["pane"] = p
 	}
-	var r struct{ Tasks []task.Task }
+	var r struct {
+		Tasks  []task.Task
+		Caller caller
+	}
 	if err := c.call("POST", "/api/tasks", req, &r, 2*time.Minute); err != nil {
 		if strings.Contains(err.Error(), "派出了") {
 			return fmt.Errorf("%v（task list 看已经派出的）", err)
@@ -466,9 +468,40 @@ func (c *CLI) cmdNew(args []string) error {
 	} else {
 		fmt.Fprintln(c.Out, "用户在 hub 的总览和侧栏里能看到、打开每一个。")
 	}
+	if r.Caller.Lead {
+		fmt.Fprintln(c.Out)
+		c.leadNext(r.Caller)
+		return nil
+	}
 	fmt.Fprintln(c.Out, "\n下一步：在后台运行这条命令（Bash 工具的 run_in_background），然后结束这一轮。任务都做完时它会退出，你会被自动唤醒并看到结果：")
 	fmt.Fprintf(c.Out, "  %s task wait %s\n", shellArg(c.Exe), strings.Join(ids, " "))
 	return nil
+}
+
+// caller is what the hub knows of the session a command came from.
+type caller struct {
+	Lead    bool // a main conversation
+	Waiting bool // a task next (or wait) of it is attached
+}
+
+// leadNext tells a main conversation what to do after handing out work.
+func (c *CLI) leadNext(k caller) {
+	if k.Waiting {
+		fmt.Fprintln(c.Out, "下一步：后台已经有一个 task next 在等结果，不用再起。直接结束这一轮，有结果时你会被唤醒。")
+		return
+	}
+	fmt.Fprintln(c.Out, "下一步：用 Bash 的 run_in_background 运行下面这条命令，然后结束这一轮。任何一个任务有结果（做完了、在问问题、结束了）它就退出，你会被唤醒：")
+	fmt.Fprintf(c.Out, "  %s task next\n", shellArg(c.Exe))
+}
+
+// callerInfo asks the hub about the calling session (zero outside tmux or
+// when the hub can't tell).
+func (c *CLI) callerInfo() caller {
+	var k caller
+	if p := c.pane(); p != "" {
+		c.call("GET", "/api/tasks/caller?"+url.Values{"pane": {p}}.Encode(), nil, &k, callTimeout)
+	}
+	return k
 }
 
 // ---- list / show ----
@@ -778,6 +811,172 @@ func (c *CLI) waitReport(r waitReply, anyOne bool, timedOut string) {
 	fmt.Fprintf(c.Out, "\n完整记录：%s task show ID。在 worktree 里看改动（git log / git diff 主分支...分支）后再告诉用户结果。\n", shellArg(c.Exe))
 }
 
+// ---- next ----
+
+// prompt is a worker's open numbered choice.
+type prompt struct {
+	Question string
+	Options  []struct{ Key, Label string }
+}
+
+type nextReply struct {
+	Done    bool
+	Tasks   []task.Task
+	Asks    map[string]string
+	Prompts map[string]*prompt
+	Live    int
+}
+
+var eventText = map[string]string{task.Review: "做完了", task.Waiting: "在问问题", task.Ended: "已结束"}
+
+func (c *CLI) cmdNext(args []string) error {
+	fs := c.newFlags("next")
+	timeout := fs.Duration("timeout", 24*time.Hour, "")
+	asJSON := fs.Bool("json", false, "")
+	pos, err := c.parse(fs, nextHelp(c.Exe), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return usageErr("next 不要参数：%s（等某个任务用 task wait ID）", strings.Join(pos, " "))
+	}
+	if *timeout <= 0 {
+		return usageErr("--timeout 要大于 0")
+	}
+	pane := c.pane()
+	if pane == "" {
+		return usageErr("task next 等的是你这个会话派出的任务，要在 hub 的会话里运行（需要 $TMUX_PANE）。在别处等某个任务用 %s task wait ID", shellArg(c.Exe))
+	}
+	deadline := c.Now().Add(*timeout)
+	warned := false
+	retry := func(err error) bool {
+		var down hubDown
+		if !errors.As(err, &down) || !c.Now().Before(deadline) {
+			return false
+		}
+		if !warned {
+			warned = true
+			fmt.Fprintf(c.Err, "%v\n继续重试，直到 hub 回来或等够 %s\n", err, *timeout)
+		}
+		c.Sleep(min(3*time.Second, deadline.Sub(c.Now())))
+		return true
+	}
+	q := url.Values{"pane": {pane}}
+	var last *nextReply
+	for {
+		left := deadline.Sub(c.Now())
+		if left <= 0 {
+			break
+		}
+		hold := min(c.Hold, left)
+		q.Set("hold", fmt.Sprint(max(int(hold.Round(time.Second)/time.Second), 1)))
+		var r nextReply
+		if err := c.call("GET", "/api/tasks/next?"+q.Encode(), nil, &r, hold+20*time.Second); err != nil {
+			if retry(err) {
+				continue
+			}
+			return err
+		}
+		if warned {
+			fmt.Fprintln(c.Err, "hub 连上了，继续等")
+			warned = false
+		}
+		last = &r
+		if !r.Done {
+			continue
+		}
+		if *asJSON {
+			c.printJSON(r)
+		} else {
+			c.nextReport(r)
+		}
+		// printed: now the hub may stop reporting them (at least once)
+		if len(r.Tasks) > 0 {
+			acks := make([]task.Ack, len(r.Tasks))
+			for i, t := range r.Tasks {
+				acks[i] = task.Ack{ID: t.ID, Rev: t.Rev}
+			}
+			for {
+				err := c.call("POST", "/api/tasks/told", map[string]any{"pane": pane, "acks": acks}, nil, callTimeout)
+				if err == nil {
+					break
+				}
+				if !retry(err) {
+					fmt.Fprintf(c.Err, "没能告诉 hub 这些结果已经看过（%v），下次 task next 可能再报一遍\n", err)
+					break
+				}
+			}
+		}
+		return nil
+	}
+	if last == nil {
+		return exitError{exitTimeout, fmt.Sprintf("等了 %s，hub 一直连不上", *timeout)}
+	}
+	if *asJSON {
+		c.printJSON(last)
+		return exitError{exitTimeout, ""}
+	}
+	fmt.Fprintf(c.Out, "等了 %s，还没有任务出结果（退出码 3）：%d 个任务还没做完。要接着等就再在后台运行 %s task next。\n", *timeout, last.Live, shellArg(c.Exe))
+	return exitError{exitTimeout, ""}
+}
+
+func (c *CLI) nextReport(r nextReply) {
+	w := c.Out
+	if len(r.Tasks) == 0 {
+		fmt.Fprintln(w, "你名下没有在做的任务，没有什么可等的，不用再运行 task next。")
+		return
+	}
+	if len(r.Tasks) == 1 {
+		fmt.Fprintln(w, "任务有结果了：")
+	} else {
+		fmt.Fprintf(w, "%d 个任务有结果了：\n", len(r.Tasks))
+	}
+	for _, t := range r.Tasks {
+		c.printEvent(t, r.Asks[t.ID], r.Prompts[t.ID])
+	}
+	fmt.Fprintln(w)
+	if r.Live > 0 {
+		fmt.Fprintf(w, "还有 %d 个任务没出结果（在做，或在等回答）。处理完上面这些，再用 Bash 的 run_in_background 运行 %s task next，然后结束这一轮。\n", r.Live, shellArg(c.Exe))
+	} else {
+		fmt.Fprintln(w, "没有别的任务在做了，处理完上面这些不用再等。")
+	}
+}
+
+// printEvent prints one result of task next.
+func (c *CLI) printEvent(t task.Task, ask string, p *prompt) {
+	w := c.Out
+	fmt.Fprintf(w, "── %s · %s · %s\n", t.ID, eventText[t.State], t.Title)
+	parts := []string{"会话 " + t.Session}
+	if t.Branch != "" {
+		parts = append(parts, "分支 "+t.Branch)
+	}
+	if g := gitLine(t); g != "" {
+		parts = append(parts, g)
+	}
+	fmt.Fprintln(w, "   "+strings.Join(parts, " · "))
+	if t.WorktreePath != "" && !t.Removed {
+		fmt.Fprintf(w, "   worktree %s\n", t.WorktreePath)
+	}
+	if t.State == task.Waiting {
+		switch {
+		case p != nil && len(p.Options) > 0:
+			fmt.Fprintf(w, "   问题：%s\n", p.Question)
+			for _, o := range p.Options {
+				fmt.Fprintf(w, "     %s. %s\n", o.Key, o.Label)
+			}
+			fmt.Fprintf(w, "   回答：%s task answer %s 编号（答案能从用户的话或项目约定里得出才代答；要权限的确认交给用户）\n", shellArg(c.Exe), t.ID)
+		case ask != "":
+			fmt.Fprintf(w, "   在等用户：%s（不是选择题：请用户在 hub 里打开会话 %s 处理）\n", ask, t.Session)
+		default:
+			fmt.Fprintf(w, "   在等用户（请用户在 hub 里打开会话 %s 看看）\n", t.Session)
+		}
+	}
+	if last := strings.TrimSpace(t.Last); last != "" {
+		fmt.Fprintln(w, "   最后的话：")
+		fmt.Fprintln(w, indent(last, "     "))
+	}
+}
+
 // ---- send / finish ----
 
 func (c *CLI) cmdSend(args []string) error {
@@ -812,12 +1011,60 @@ func (c *CLI) cmdSend(args []string) error {
 	case task.Ended:
 		return fmt.Errorf("任务 %s 已经结束了，会话关了，发不了", t.ID)
 	case task.Waiting:
-		return fmt.Errorf("任务 %s 的 worker 正在等用户回答问题，现在发的话会被当成回答。请让用户在 hub 里打开会话 %s 回答", t.ID, t.Session)
+		return fmt.Errorf("任务 %s 的 worker 正在等用户回答问题，现在发的话会被当成回答。选择题用 %s task answer %s 编号 回答（task show 看问题），否则请让用户在 hub 里打开会话 %s 回答", t.ID, shellArg(c.Exe), t.ID, t.Session)
 	}
 	if err := c.call("POST", "/api/sessions/"+url.PathEscape(t.Session)+"/send", map[string]string{"text": text}, nil, callTimeout); err != nil {
 		return err
 	}
+	if k := c.callerInfo(); k.Lead {
+		fmt.Fprintf(c.Out, "已发给任务 %s（会话 %s）。\n", t.ID, t.Session)
+		c.leadNext(k)
+		return nil
+	}
 	fmt.Fprintf(c.Out, "已发给任务 %s（会话 %s）。等它做完：%s task wait %s\n", t.ID, t.Session, shellArg(c.Exe), t.ID)
+	return nil
+}
+
+// ---- answer ----
+
+func (c *CLI) cmdAnswer(args []string) error {
+	fs := c.newFlags("answer")
+	pos, err := c.parse(fs, answerHelp(c.Exe), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 2 {
+		return usageErr("answer 要任务 ID 和选项编号")
+	}
+	key := strings.TrimSpace(pos[1])
+	if len(key) != 1 || key[0] < '1' || key[0] > '9' {
+		return usageErr("选项编号是 1 到 9 的一个数字：%q", pos[1])
+	}
+	list, err := c.tasks()
+	if err != nil {
+		return err
+	}
+	t, err := find(list, pos[0])
+	if err != nil {
+		return err
+	}
+	var r struct {
+		Label  string
+		Caller caller
+	}
+	if err := c.call("POST", "/api/tasks/"+url.PathEscape(t.ID)+"/answer", map[string]string{"key": key, "pane": c.pane()}, &r, callTimeout); err != nil {
+		return err
+	}
+	picked := key
+	if r.Label != "" {
+		picked += "（" + r.Label + "）"
+	}
+	fmt.Fprintf(c.Out, "已回答任务 %s：选了 %s。\n", t.ID, picked)
+	if r.Caller.Lead {
+		c.leadNext(r.Caller)
+		return nil
+	}
+	fmt.Fprintf(c.Out, "等它做完：%s task wait %s\n", shellArg(c.Exe), t.ID)
 	return nil
 }
 

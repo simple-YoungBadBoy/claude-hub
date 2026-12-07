@@ -477,6 +477,27 @@ button.armed { background: var(--danger-bg); border-color: var(--danger-line); c
 .session-branch { font-size: 11px; color: var(--accent2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: flex; gap: 4px; align-items: center; }
 .session-branch .task-mark { font-size: 9.5px; line-height: 14px; padding: 0 4px; }
 
+/* 主对话 */
+.lead-mark { flex-shrink: 0; display: inline-block; font-size: 10px; font-weight: 700; padding: 0 6px; margin-right: 5px; border-radius: 99px; background: var(--accent); color: #fff; line-height: 16px; vertical-align: 1px; }
+.board-card-head .lead-mark { margin-right: 0; }
+.modal label.lead-check { flex-direction: row; align-items: flex-start; gap: 8px; font-size: 12.5px; line-height: 1.5; margin: 2px 0; }
+.modal label.lead-check input { margin-top: 3px; }
+.modal label.lead-check b { color: var(--text); }
+.lead-strip { display: flex; align-items: center; gap: 6px; padding: 5px 10px; border-bottom: 1px solid var(--line); background: var(--panel); overflow-x: auto; scrollbar-width: none; font-size: 12px; flex-shrink: 0; }
+.lead-strip::-webkit-scrollbar { display: none; }
+.lead-strip-head { color: var(--muted); white-space: nowrap; flex-shrink: 0; }
+.lead-task { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; max-width: 280px; padding: 3px 10px; font-size: 12px; border-radius: 99px; }
+.lead-task-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lead-task-state { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.lead-task.ts-waiting { border-color: var(--yellow); }
+.lead-task.ts-waiting .lead-task-state { color: var(--yellow); }
+.lead-task.ts-review { border-color: var(--green); }
+.lead-task.ts-review .lead-task-state { color: var(--green); }
+@media (max-width: 700px) {
+  .lead-strip { padding: 4px 8px; }
+  .lead-task { max-width: 70vw; }
+}
+
 /* 已完成 */
 .task-history { display: flex; flex-direction: column; gap: 6px; }
 .th-toggle { align-self: flex-start; border: 0; padding: 4px 2px; color: var(--muted); font-size: 13px; }

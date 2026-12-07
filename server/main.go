@@ -66,7 +66,8 @@ type server struct {
 	dataDir  string
 	token    string
 	command  string
-	escMs    int // tmux escape-time to set when it's still tmux's 500ms default; <0 = leave alone
+	exe      string // this binary, for the commands a main conversation runs
+	escMs    int    // tmux escape-time to set when it's still tmux's 500ms default; <0 = leave alone
 	hub      *hub.Hub
 	mon      *tmux.Monitor
 	table    *poker.Table
@@ -121,6 +122,11 @@ func main() {
 
 	mime.AddExtensionType(".webmanifest", "application/manifest+json")
 	s := &server{dataDir: *data, command: *command, escMs: *escMs, hub: hub.New(), mon: tmux.NewMonitor(), pushQ: make(chan func(), 32)}
+	if exe, err := hooks.Executable(); err == nil {
+		s.exe = exe
+	} else {
+		s.exe = "claude-hub"
+	}
 	go func() {
 		for {
 			pruneUploads(filepath.Join(s.dataDir, "uploads"), uploadMaxAge)
@@ -585,6 +591,7 @@ func (s *server) routes(mux *http.ServeMux) {
 			Continue  bool   // resume the directory's last conversation
 			Resume    string // or this one (a session id from /api/history)
 			Fork      bool   // as a new conversation branching off it
+			Lead      bool   // a main conversation: dispatches, verifies, reports
 		}
 		if err := decode(r, &body); err != nil {
 			return nil, err
@@ -604,7 +611,16 @@ func (s *server) routes(mux *http.ServeMux) {
 		case body.Continue:
 			command += " --continue"
 		}
-		name, err := tmux.Create(body.Name, dir, command)
+		create := tmux.Create
+		if body.Lead {
+			flags, err := s.leadFlags()
+			if err != nil {
+				return nil, err
+			}
+			command += flags
+			create = tmux.CreateLead
+		}
+		name, err := create(body.Name, dir, command)
 		if err != nil {
 			return nil, err
 		}
@@ -792,13 +808,21 @@ func (s *server) routes(mux *http.ServeMux) {
 			}
 			return nil, err
 		}
-		return map[string]any{"tasks": made}, nil
+		return map[string]any{"tasks": made, "caller": s.caller(req.Pane)}, nil
 	}))
 	mux.HandleFunc("GET /api/tasks", s.api(func(r *http.Request) (any, error) {
 		return map[string]any{"tasks": s.tasks.List()}, nil
 	}))
 	// `claude-hub task wait`: a long poll on some tasks
 	mux.HandleFunc("GET /api/tasks/wait", s.api(s.waitTasks))
+	// `claude-hub task next`: a long poll on the results of a session's tasks
+	mux.HandleFunc("GET /api/tasks/next", s.api(s.nextTasks))
+	mux.HandleFunc("POST /api/tasks/told", s.api(s.toldTasks))
+	// what the session in a pane is, for the next step a command suggests
+	mux.HandleFunc("GET /api/tasks/caller", s.api(func(r *http.Request) (any, error) {
+		return s.caller(r.URL.Query().Get("pane")), nil
+	}))
+	mux.HandleFunc("POST /api/tasks/{id}/answer", s.api(s.answerTask))
 	mux.HandleFunc("POST /api/tasks/{id}/finish", s.api(func(r *http.Request) (any, error) {
 		var body struct{ Clean bool }
 		if err := decode(r, &body); err != nil {
@@ -1279,6 +1303,9 @@ func (s *server) waitTasks(r *http.Request) (any, error) {
 			release = next
 		}
 		if task.WaitDone(states, anyOne) {
+			if task.ValidPane(pane) {
+				s.mon.EndWait(pane) // the client exits with this answer
+			}
 			return s.waitAnswer(picked, true), nil
 		}
 		select {
@@ -1352,6 +1379,221 @@ func (s *server) waitAnswer(list []task.Task, done bool) map[string]any {
 		}
 	}
 	return map[string]any{"done": done, "tasks": list, "asks": asks}
+}
+
+// ---- main conversations ----
+
+// leadFlags writes the main conversation's system prompt into the data
+// directory (every time, so an upgrade refreshes it) and returns what its
+// claude command line gets on top of the usual.
+func (s *server) leadFlags() (string, error) {
+	file := s.path("lead-prompt.md")
+	if err := os.WriteFile(file, []byte(task.LeadPrompt(s.exe)), 0o600); err != nil {
+		return "", fmt.Errorf("写主对话的提示词：%w", err)
+	}
+	return task.LeadFlags(s.exe, file), nil
+}
+
+// callerInfo is what the hub knows of the session a task command came from:
+// whether it is a main conversation and whether a `task next` (or `task
+// wait`) of its is attached, so the command can say what to do next.
+type callerInfo struct {
+	Lead    bool `json:"lead"`
+	Waiting bool `json:"waiting"`
+}
+
+func (s *server) paneSession(pane string) string {
+	if !task.ValidPane(pane) || s.tasks.PaneSession == nil {
+		return ""
+	}
+	return s.tasks.PaneSession(pane)
+}
+
+func (s *server) caller(pane string) callerInfo {
+	name := s.paneSession(pane)
+	if name == "" {
+		return callerInfo{}
+	}
+	c := callerInfo{Waiting: s.mon.Waiters(pane) > 0}
+	for _, x := range s.mon.Sessions() {
+		if x.Name == name {
+			c.Lead = x.Lead
+		}
+	}
+	return c
+}
+
+// nextTasks answers one long poll of `claude-hub task next`: the results of
+// the pane's session's tasks it hasn't been told yet (at once if there are
+// any, or if nothing is left to wait for), else after hold seconds (at most
+// 30) or as soon as one comes. The session is the pane's, never the
+// client's word. While held the session shows its tasks' counts.
+func (s *server) nextTasks(r *http.Request) (any, error) {
+	q := r.URL.Query()
+	pane := q.Get("pane")
+	if !task.ValidPane(pane) {
+		return nil, errors.New("task next 要在 hub 的会话里运行（缺 $TMUX_PANE）")
+	}
+	parent := s.paneSession(pane)
+	if parent == "" {
+		return nil, errors.New("找不到这个 pane 所在的会话")
+	}
+	hold, _ := strconv.Atoi(q.Get("hold"))
+	hold = min(max(hold, 0), 30)
+	deadline := time.NewTimer(time.Duration(hold) * time.Second)
+	defer deadline.Stop()
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
+	for {
+		changes := s.tasks.Changes()
+		pending, live := s.tasks.Inbox(parent)
+		next := s.mon.WaitTasks(pane, nextText(s.tasks.List(), parent))
+		if release != nil {
+			release()
+		}
+		release = next
+		if len(pending) > 0 || live == 0 {
+			s.mon.EndWait(pane) // the client exits with this answer
+			return s.nextAnswer(pending, live, true), nil
+		}
+		select {
+		case <-changes:
+		case <-deadline.C:
+			return s.nextAnswer(nil, live, false), nil
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		}
+	}
+}
+
+// nextText is what a session waiting on its tasks shows, e.g.
+// "等任务：2 个任务在做，1 个待验收" (a main conversation drops the prefix).
+func nextText(all []task.Task, parent string) string {
+	n := map[string]int{}
+	for _, t := range all {
+		if t.Parent != parent || !t.Live() {
+			continue
+		}
+		switch {
+		case t.State == task.Starting || t.State == task.Working:
+			n["在做"]++
+		case t.State == task.Waiting:
+			n["在等回答"]++
+		case t.State == task.Review:
+			n["待验收"]++
+		default:
+			n["已结束"]++
+		}
+	}
+	var parts []string
+	for _, w := range []string{"在做", "在等回答", "待验收", "已结束"} {
+		if c := n[w]; c > 0 {
+			if len(parts) == 0 {
+				parts = append(parts, fmt.Sprintf("%d 个任务%s", c, w))
+			} else {
+				parts = append(parts, fmt.Sprintf("%d 个%s", c, w))
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return "等任务"
+	}
+	return "等任务：" + strings.Join(parts, "，")
+}
+
+// nextAnswer is the reply to `task next`: the results (with, for a worker
+// that asks, its question and numbered options) and how many other tasks
+// are still live.
+func (s *server) nextAnswer(pending []task.Task, live int, done bool) map[string]any {
+	if pending == nil {
+		pending = []task.Task{}
+	}
+	a := s.waitAnswer(pending, done)
+	prompts := map[string]*tmux.Prompt{}
+	for _, t := range pending {
+		if t.State != task.Waiting {
+			continue
+		}
+		if p := s.mon.Prompt(t.Session); p != nil {
+			prompts[t.ID] = p
+		}
+	}
+	a["prompts"] = prompts
+	a["live"] = live
+	return a
+}
+
+// toldTasks records results `task next` has printed: only for tasks of the
+// pane's session.
+func (s *server) toldTasks(r *http.Request) (any, error) {
+	var body struct {
+		Pane string
+		Acks []task.Ack
+	}
+	if err := decode(r, &body); err != nil {
+		return nil, err
+	}
+	parent := s.paneSession(body.Pane)
+	if parent == "" {
+		return nil, errors.New("找不到这个 pane 所在的会话")
+	}
+	return map[string]int{"told": s.tasks.Told(parent, body.Acks)}, nil
+}
+
+// answerTask picks an option of the numbered choice a task's worker has
+// open (`claude-hub task answer`).
+func (s *server) answerTask(r *http.Request) (any, error) {
+	var body struct{ Key, Pane string }
+	if err := decode(r, &body); err != nil {
+		return nil, err
+	}
+	id := r.PathValue("id")
+	var t *task.Task
+	for _, x := range s.tasks.List() {
+		if x.ID == id {
+			x := x
+			t = &x
+		}
+	}
+	switch {
+	case t == nil:
+		return nil, errors.New("没有这个任务")
+	case t.State == task.Ended:
+		return nil, fmt.Errorf("任务 %s 已经结束了，没有问题可答", t.ID)
+	}
+	p := s.mon.Prompt(t.Session)
+	if p == nil {
+		return nil, fmt.Errorf("任务 %s 的 worker 现在没有在等选择题（%s）", t.ID, taskStateWord(t.State))
+	}
+	label := ""
+	for _, o := range p.Options {
+		if o.Key == body.Key {
+			label = o.Label
+		}
+	}
+	if err := tmux.Answer(t.Session, p, body.Key); err != nil {
+		return nil, err
+	}
+	s.mon.Nudge()
+	return map[string]any{"task": t, "label": label, "caller": s.caller(body.Pane)}, nil
+}
+
+func taskStateWord(st string) string {
+	switch st {
+	case task.Starting:
+		return "启动中"
+	case task.Working:
+		return "工作中"
+	case task.Waiting:
+		return "在等用户，但不是选择题"
+	case task.Review:
+		return "待验收"
+	}
+	return st
 }
 
 // ---- hooks ----

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -187,6 +189,9 @@ func TestWaitTasksLongPoll(t *testing.T) {
 	}
 	if l := r["tasks"].([]task.Task); len(l) != 1 || l[0].State != task.Review {
 		t.Fatalf("tasks %+v", l)
+	}
+	if s.mon.Waiters("%7") != 0 {
+		t.Fatal("a wait that is over still counts as attached")
 	}
 }
 
@@ -447,5 +452,155 @@ func TestUpgradeRouteIgnoresRequest(t *testing.T) {
 	// a second one while it runs is refused
 	if c := call("POST", "/api/upgrade", "", auth); c != http.StatusBadRequest || len(rr.jobs) != 1 {
 		t.Fatalf("second upgrade: %d, %d jobs", c, len(rr.jobs))
+	}
+}
+
+// `task next`: results of the pane's session's tasks, each once (after
+// told), at once when any are there or nothing is left to wait for.
+func TestNextTasks(t *testing.T) {
+	m := task.Open(t.TempDir())
+	m.Command = "claude"
+	m.Start = func(name, dir string, argv []string) (string, error) { return "cc-" + name, nil }
+	m.PaneSession = func(p string) string { return map[string]string{"%7": "cc-lead", "%8": "cc-other"}[p] }
+	no := false
+	made, err := m.Create(task.Request{Dir: t.TempDir(), Texts: []string{"task a", "task b"}, Worktree: &no, Pane: "%7"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := made[0], made[1]
+	s := &server{tasks: m, mon: tmux.NewMonitor()}
+	next := func(q string) map[string]any {
+		t.Helper()
+		v, err := s.nextTasks(httptest.NewRequest("GET", "/api/tasks/next?"+q, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v.(map[string]any)
+	}
+	told := func(pane string, acks ...task.Ack) int {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"pane": pane, "acks": acks})
+		v, err := s.toldTasks(httptest.NewRequest("POST", "/api/tasks/told", bytes.NewReader(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v.(map[string]int)["told"]
+	}
+	ids := func(r map[string]any) string {
+		var out []string
+		for _, x := range r["tasks"].([]task.Task) {
+			out = append(out, x.ID)
+		}
+		return strings.Join(out, ",")
+	}
+	for _, q := range []string{"hold=0", "pane=x&hold=0", "pane=%259&hold=0"} {
+		if _, err := s.nextTasks(httptest.NewRequest("GET", "/api/tasks/next?"+q, nil)); err == nil {
+			t.Errorf("%s: no error", q)
+		}
+	}
+	if r := next("pane=%257&hold=0"); r["done"] != false || r["live"] != 2 || ids(r) != "" {
+		t.Fatalf("nothing yet: %v", r)
+	}
+	if s.mon.Waiters("%7") != 1 {
+		t.Fatal("a held wait that will be asked again counts as attached")
+	}
+	sync := func(st map[string]string) {
+		var l []tmux.Session
+		for n, x := range st {
+			l = append(l, tmux.Session{Name: n, Claude: true, Status: x})
+		}
+		m.Sync(l)
+	}
+	// another session's next sees nothing of these
+	if r := next("pane=%258&hold=0"); r["done"] != true || ids(r) != "" || r["live"] != 0 {
+		t.Fatalf("other session: %v", r)
+	}
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		sync(map[string]string{a.Session: "working", b.Session: "working"})
+		time.Sleep(50 * time.Millisecond)
+		sync(map[string]string{a.Session: "idle", b.Session: "working"})
+	}()
+	start := time.Now()
+	r := next("pane=%257&hold=10")
+	if r["done"] != true || ids(r) != a.ID || r["live"] != 1 || time.Since(start) > 3*time.Second {
+		t.Fatalf("a's result: %v", r)
+	}
+	if s.mon.Waiters("%7") != 0 {
+		t.Fatal("the client exits with a result: no waiter attached any more")
+	}
+	// not told yet: reported again
+	if r := next("pane=%257&hold=0"); ids(r) != a.ID {
+		t.Fatalf("again before told: %v", r)
+	}
+	if told("%8", task.Ack{ID: a.ID, Rev: 1}) != 0 {
+		t.Fatal("another session acknowledged it")
+	}
+	if told("%7", task.Ack{ID: a.ID, Rev: 1}) != 1 {
+		t.Fatal("not told")
+	}
+	if r := next("pane=%257&hold=0"); r["done"] != false || ids(r) != "" || r["live"] != 1 {
+		t.Fatalf("after told: %v", r)
+	}
+	m.SyncAt([]tmux.Session{{Name: a.Session, Claude: true, Status: "idle"}}, time.Now().Add(time.Minute)) // b's session is gone
+	r = next("pane=%257&hold=0")
+	if l := r["tasks"].([]task.Task); len(l) != 1 || l[0].ID != b.ID || l[0].State != task.Ended || r["live"] != 0 {
+		t.Fatalf("b ended: %v", r)
+	}
+	told("%7", task.Ack{ID: b.ID, Rev: 1})
+	if r := next("pane=%257&hold=30"); r["done"] != true || ids(r) != "" || r["live"] != 0 {
+		t.Fatalf("nothing to wait for answers at once: %v", r)
+	}
+}
+
+func TestNextText(t *testing.T) {
+	all := []task.Task{
+		{Parent: "p", State: task.Working}, {Parent: "p", State: task.Starting}, {Parent: "p", State: task.Review, Rev: 1},
+		{Parent: "p", State: task.Review, Rev: 1, Told: 1}, {Parent: "q", State: task.Working}, {Parent: "p", State: task.Waiting, Rev: 1, Told: 1},
+	}
+	if got := nextText(all, "p"); got != "等任务：2 个任务在做，1 个在等回答，1 个待验收" {
+		t.Fatalf("%q", got)
+	}
+	if got := tmux.LeadText(nextText(all[2:3], "p")); got != "1 个任务待验收" {
+		t.Fatalf("%q", got)
+	}
+}
+
+func TestAnswerTaskRefusals(t *testing.T) {
+	m := task.Open(t.TempDir())
+	m.Command = "claude"
+	m.Start = func(name, dir string, argv []string) (string, error) { return "cc-" + name, nil }
+	m.Kill = func(string) error { return nil }
+	m.PaneSession = func(string) string { return "" }
+	no := false
+	made, err := m.Create(task.Request{Dir: t.TempDir(), Texts: []string{"one", "two"}, Worktree: &no})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Finish(made[1].ID, false)
+	s := &server{tasks: m, mon: tmux.NewMonitor()}
+	answer := func(id string) error {
+		r := httptest.NewRequest("POST", "/api/tasks/"+id+"/answer", strings.NewReader(`{"key":"1"}`))
+		r.SetPathValue("id", id)
+		_, err := s.answerTask(r)
+		return err
+	}
+	for id, want := range map[string]string{"nope": "没有这个任务", made[0].ID: "没有在等选择题", made[1].ID: "已经结束"} {
+		if err := answer(id); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want %q", id, err, want)
+		}
+	}
+}
+
+func TestLeadFlagsWritesThePrompt(t *testing.T) {
+	s := &server{dataDir: t.TempDir(), exe: "/opt/hub/bin/claude-hub"}
+	os.WriteFile(s.path("lead-prompt.md"), []byte("old"), 0o600)
+	flags, err := s.leadFlags()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(s.path("lead-prompt.md"))
+	if !strings.Contains(string(b), "/opt/hub/bin/claude-hub task next") || !strings.Contains(flags, s.path("lead-prompt.md")) || !strings.Contains(flags, "--allowedTools") {
+		t.Fatalf("prompt %q\nflags %s", b, flags)
 	}
 }

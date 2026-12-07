@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
+import { loadPref, savePref } from "../prefs";
 import { fmtBytes, memTight, useSysInfo } from "./ServerLoad";
 
-export type CreateOpts = { resume?: string; fork?: boolean };
+export type CreateOpts = { resume?: string; fork?: boolean; lead?: boolean };
+const LEAD_KEY = "hub.newLead";
 type Past = { id: string; title: string; last?: string; at: number; open?: string };
 
 type Props = {
@@ -21,6 +23,7 @@ export default function NewSession({ dirs, onCreate, onClose }: Props) {
   const [resume, setResume] = useState("");
   const [fork, setFork] = useState(false);
   const [more, setMore] = useState(false);
+  const [lead, setLead] = useState(() => loadPref<boolean>(LEAD_KEY, false) === true);
   // the directory's earlier conversations, to pick one up again
   useEffect(() => {
     let live = true;
@@ -42,7 +45,8 @@ export default function NewSession({ dirs, onCreate, onClose }: Props) {
     setBusy(true);
     setErr("");
     try {
-      await onCreate(name, dir, resume ? { resume, fork } : {});
+      savePref(LEAD_KEY, lead);
+      await onCreate(name, dir, { ...(resume ? { resume, fork } : {}), ...(lead ? { lead } : {}) });
     } catch (e) {
       setErr((e as Error).message);
       setBusy(false);
@@ -111,6 +115,13 @@ export default function NewSession({ dirs, onCreate, onClose }: Props) {
             )}
           </div>
         )}
+        <label className="check lead-check">
+          <input type="checkbox" checked={lead} onChange={(e) => setLead(e.target.checked)} />
+          <span>
+            <b>主对话</b>
+            <span className="muted">：只确认需求、派 worker 去做、验收和汇报，自己不干活，随时能接下一个需求</span>
+          </span>
+        </label>
         {sys?.available && (
           <div className={`new-mem ${memTight(sys) ? "error" : "muted"}`}>
             服务器还剩 {fmtBytes(sys.memAvail)} 内存{avg > 0 && `，每个会话平均占 ${fmtBytes(avg)}`}

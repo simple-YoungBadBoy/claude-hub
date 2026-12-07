@@ -3,6 +3,12 @@ import type { Session } from "../types";
 
 export const statusText: Record<string, string> = { working: "工作中", waiting: "等你确认", idle: "空闲", error: "出错", "": "" };
 
+/** What a session is doing, in a few words; a free main conversation adds what its tasks do: "空闲 · 2 个任务在做". */
+export function doingText(s: Session) {
+  if (s.lead && s.status === "idle" && s.activity) return `${statusText.idle} · ${s.activity}`;
+  return s.activity || statusText[s.status];
+}
+
 export function fmtK(n: number) {
   return n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : `${Math.round(n / 1000)}k`;
 }

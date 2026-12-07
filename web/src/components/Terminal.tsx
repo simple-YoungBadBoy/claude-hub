@@ -4,7 +4,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
 import { api, upload, wsURL } from "../api";
-import type { Preview, Session } from "../types";
+import type { Preview, Session, Task } from "../types";
 import { getTheme, onTheme, type Theme } from "../theme";
 import { pathLinks } from "../termLinks";
 import { liveSocket, type LiveSocket } from "../livesock";
@@ -15,6 +15,7 @@ import { clearField } from "./SessionBits";
 import { shrinkImage } from "../shrink";
 import type { InspectTab } from "./Inspector";
 import { onInspect, takeInspect } from "../tasks";
+import LeadStrip from "./LeadStrip";
 
 // the inspector (and its markdown renderer) loads on first use
 const Inspector = lazy(() => import("./Inspector"));
@@ -22,6 +23,8 @@ const Inspector = lazy(() => import("./Inspector"));
 type Props = {
   session: string;
   info?: Session;
+  kids?: Task[]; // a main conversation's tasks that are not ended
+  onOpen?: (name: string) => void;
   previews: Preview[];
   visible: boolean;
   docked?: boolean; // shown beside another tab: don't steal the keyboard
@@ -204,7 +207,7 @@ type Sugg = { kind: "file" | "cmd"; start: number; end: number; items: SuggItem[
 // keys that go straight to Claude while the input bar is empty
 const PASS_EMPTY: Record<string, string> = { ArrowUp: "\x1b[A", ArrowDown: "\x1b[B", Tab: "\t" };
 
-export default function Terminal({ session, info, previews, visible, docked, onToast, onPalette }: Props) {
+export default function Terminal({ session, info, kids, onOpen, previews, visible, docked, onToast, onPalette }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const termRef = useRef<XTerm | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -771,6 +774,7 @@ export default function Terminal({ session, info, previews, visible, docked, onT
           }}
         />
       </div>
+      {info?.lead && onOpen && <LeadStrip tasks={kids ?? []} onOpen={onOpen} />}
       <div className="term-main">
         <div className="term-box" ref={box} />
         {pv && <PreviewPanel session={session} previews={previews} onClose={() => setPv(false)} onToast={onToast} />}

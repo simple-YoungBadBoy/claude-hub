@@ -11,6 +11,8 @@ English · [简体中文](README.zh-CN.md)
 </div>
 
 - **Sessions**: every tmux session running `claude`, with live status (working / waiting for you / idle). "New chat" opens a new tmux session.
+- **Main conversation**: tick 主对话 when you start a chat and that Claude becomes your coordinator. You only talk to it: it confirms what you want, dispatches each requirement to a worker Claude, is woken as each one finishes, checks the work and reports back. It does no work itself, so it is always free for your next requirement. The hub never calls a model on its own.
+- **Tasks**: every dispatched requirement is a task with its own Claude, by default in its own git worktree and branch. Tasks show up as cards: answer their questions, review the diff, have them merge, clean up. You can also write them yourself on 🗂️ 总览, or type `/dispatch` in any conversation.
 - **Terminal**: full xterm.js terminal attached to the session; Shift+Enter for newlines.
 - **Images**: drag in, ⌘V a screenshot, or 📎 — the file is uploaded to the server and pasted into Claude as `[Image #N]`.
 - **Keyboard**: ⌘K command palette (jump to any session, new chat, pages), ⌘1–9 sessions, ⌘B hide the list, ⌘= / ⌘- terminal font. Unsent input is kept per session.

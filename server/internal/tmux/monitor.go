@@ -4,6 +4,7 @@ import (
 	"log"
 	"os"
 	"reflect"
+	"strings"
 	"sync"
 	"time"
 )
@@ -43,6 +44,9 @@ type taskWait struct {
 	n     int       // requests being served
 	text  string    // e.g. "等任务：2 个在做"
 	until time.Time // after the last request: still waiting until then
+	// final: the last answer ended the wait (the client exits rather than
+	// asking again), so the grace no longer counts as a waiter attached
+	final bool
 }
 
 // WaitGrace keeps a session waiting on tasks a little after its last wait
@@ -88,6 +92,7 @@ func (m *Monitor) WaitTasks(pane, text string) (release func()) {
 	changed := w.n == 0 && !m.now().Before(w.until) || w.text != text
 	w.n++
 	w.text = text
+	w.final = false
 	m.waitMu.Unlock()
 	if changed {
 		m.Nudge()
@@ -102,6 +107,50 @@ func (m *Monitor) WaitTasks(pane, text string) (release func()) {
 		})
 	}
 }
+
+// EndWait marks a pane's wait as over: the answer being sent ends it, and
+// its client exits instead of asking again.
+func (m *Monitor) EndWait(pane string) {
+	m.waitMu.Lock()
+	defer m.waitMu.Unlock()
+	if w := m.waits[pane]; w != nil {
+		w.final = true
+	}
+}
+
+// Waiters is how many task waits are attached to a pane: requests being
+// served, or one between two requests of a client that will ask again.
+func (m *Monitor) Waiters(pane string) int {
+	m.waitMu.Lock()
+	defer m.waitMu.Unlock()
+	w := m.waits[pane]
+	switch {
+	case w == nil:
+		return 0
+	case w.n > 0:
+		return w.n
+	case !w.final && m.now().Before(w.until):
+		return 1
+	}
+	return 0
+}
+
+// pruneWaits drops finished waits of panes that are gone: tmux numbers
+// panes afresh once its server has exited, and a new pane must not inherit
+// an old one's wait.
+func (m *Monitor) pruneWaits(alive map[string]bool) {
+	m.waitMu.Lock()
+	defer m.waitMu.Unlock()
+	for id, w := range m.waits {
+		if !alive[id] && w.n <= 0 {
+			delete(m.waits, id)
+		}
+	}
+}
+
+// LeadText is how a main conversation that waits on its tasks reads next to
+// its status: the wait text without the "等任务：" prefix.
+func LeadText(wait string) string { return strings.TrimPrefix(wait, "等任务：") }
 
 // waitText is what a pane waits on ("" if nothing); expired waits are dropped.
 func (m *Monitor) waitText(pane string) string {
@@ -285,8 +334,14 @@ func (m *Monitor) poll() {
 		screen := Status(scr)
 		s.Status = screen
 		prev, ok := m.status[s.Name]
+		// a main conversation waiting on its tasks is free: the hub's own
+		// wait is no background work of its
+		hubShells := 0
+		if s.Lead {
+			hubShells = m.Waiters(s.PaneID)
+		}
 		if m.Hooks != nil {
-			if st, act, ctx, hooked := m.Hooks.resolve(s.PaneID, screen); hooked {
+			if st, act, ctx, hooked := m.Hooks.resolveWith(s.PaneID, screen, hubShells); hooked {
 				s.Status, s.Activity, s.Context, s.Hooked = st, act, ctx, true
 			}
 		}
@@ -300,7 +355,11 @@ func (m *Monitor) poll() {
 		}
 		// waiting on tasks dispatched with `claude-hub task`: a turn in
 		// progress, unless it needs the user meanwhile
-		if w := m.waitText(s.PaneID); w != "" && s.Status != "waiting" && s.Status != "error" && screen != "waiting" {
+		if w := m.waitText(s.PaneID); w != "" && s.Lead {
+			if s.Status == "idle" {
+				s.Activity = LeadText(w)
+			}
+		} else if w != "" && s.Status != "waiting" && s.Status != "error" && screen != "waiting" {
 			s.Status, s.Activity = "working", w
 		}
 		if screen == "waiting" {
@@ -329,6 +388,7 @@ func (m *Monitor) poll() {
 			delete(m.turns, n)
 		}
 	}
+	m.pruneWaits(panes)
 	if m.Hooks != nil {
 		// every pane counts, not just the active one: a Claude pane in
 		// another window or split keeps its hook state

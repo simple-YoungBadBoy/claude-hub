@@ -55,6 +55,11 @@ type Task struct {
 	BranchGone   bool   `json:"branchGone,omitempty"`
 	State        string `json:"state"`
 	Git          *Facts `json:"git,omitempty"`
+	// Rev counts the results a task had for its parent (each time it went
+	// into Review, Waiting or Ended); Told is the last one `task next`
+	// delivered. Rev > Told: a result the parent hasn't seen yet.
+	Rev  int `json:"rev,omitempty"`
+	Told int `json:"told,omitempty"`
 }
 
 const (
@@ -450,6 +455,9 @@ func (m *Manager) SyncAt(list []tmux.Session, now time.Time) {
 			}
 		}
 		t.State = state(t, s)
+		if t.State != before.State && Result(t.State) {
+			t.Rev++
+		}
 		if before.State != t.State || before.Last != t.Last || before.Active != t.Active || before.Ended != t.Ended {
 			dirty = true
 		}
@@ -477,6 +485,76 @@ func (m *Manager) Renamed(old, name string) {
 	if dirty {
 		m.changed()
 	}
+}
+
+// Result reports whether a task in this state has something to tell its
+// parent: it finished a turn, asks something, or ended.
+func Result(state string) bool { return state == Review || state == Waiting || state == Ended }
+
+// Pending reports whether a task has a result its parent hasn't been told.
+func (t *Task) Pending() bool { return t.Parent != "" && t.Rev > t.Told && Result(t.State) }
+
+// Live reports whether a parent still has something to wait for from a
+// task: it is working, has an untold result, or asks something (answered,
+// it works on and reports again).
+func (t *Task) Live() bool {
+	return t.State == Starting || t.State == Working || t.State == Waiting || t.Pending()
+}
+
+// Inbox is what a parent session's `task next` gets: its tasks with untold
+// results, oldest first, and how many others are still live.
+func (m *Manager) Inbox(parent string) (pending []Task, live int) {
+	if parent == "" {
+		return nil, 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, t := range m.tasks {
+		if t.Parent != parent {
+			continue
+		}
+		switch {
+		case t.Pending():
+			c := *t
+			if t.Git != nil {
+				g := *t.Git
+				c.Git = &g
+			}
+			pending = append(pending, c)
+		case t.Live():
+			live++
+		}
+	}
+	return pending, live
+}
+
+// Ack is a delivered result: one task and the Rev it was delivered at.
+type Ack struct {
+	ID  string `json:"id"`
+	Rev int    `json:"rev"`
+}
+
+// Told records results delivered to parent (only its own tasks, only
+// forward, never past what happened). It returns how many it took.
+func (m *Manager) Told(parent string, acks []Ack) int {
+	if parent == "" {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, a := range acks {
+		t := m.find(a.ID)
+		if t == nil || t.Parent != parent || a.Rev <= t.Told || a.Rev > t.Rev {
+			continue
+		}
+		t.Told = a.Rev
+		n++
+	}
+	if n > 0 {
+		m.changed()
+	}
+	return n
 }
 
 // Finished reports whether a task is done for a waiter: it finished a turn

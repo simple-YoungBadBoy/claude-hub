@@ -6,7 +6,7 @@
 //
 // Screenshots land in e2e/out/ — look at them when the UI changed.
 import { spawn, spawnSync, execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, mkdirSync, writeFileSync, appendFileSync, existsSync, rmSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, mkdirSync, writeFileSync, appendFileSync, existsSync, rmSync, readdirSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1588,6 +1588,123 @@ try {
   await page.fill(".composer textarea", "");
   assert(hooksCli("uninstall").includes("已移除 /dispatch") && !existsSync(cmdFile), "uninstall removes it");
   tmux("kill-session", "-t", `=${lead}`);
+
+  log("主对话: the 新对话 dialog's option starts Claude with the lead prompt and the task commands pre-allowed (not answer)");
+  await page.click(".new-btn");
+  await page.waitForSelector(".modal");
+  assert(!(await page.isChecked(".modal .lead-check input")), "off by default");
+  await page.fill(".modal input >> nth=0", "boss");
+  await page.fill(".modal input >> nth=1", proj);
+  await page.check(".modal .lead-check input");
+  await page.click(".modal button.primary");
+  await page.waitForSelector(".modal", { state: "detached" });
+  const boss = await until(async () => (await api("/api/state")).sessions.find((x) => x.lead)?.name, "a main conversation is listed");
+  await until(() => screen(boss).includes("fake claude ready"), "main conversation started");
+  const bossPane = tmux("display-message", "-p", "-t", `=${boss}:`, "#{pane_id}").trim();
+  const hubExe = realpathSync(bin);
+  const argv = readFileSync(join(data, "fake-argv", bossPane.slice(1)), "utf8").split("\0").slice(0, -1);
+  const spAt = argv.indexOf("--append-system-prompt");
+  const toolsAt = argv.indexOf("--allowedTools");
+  const rules = argv.slice(toolsAt + 1);
+  assert(spAt >= 0 && argv[spAt + 1].includes("你是这个项目的主对话") && argv[spAt + 1].includes(`${hubExe} task next`), `system prompt: ${argv.slice(0, 3)}`);
+  assert(toolsAt > spAt && rules.length === 18 && rules.includes(`Bash(${hubExe} task next)`) && rules.includes(`Bash(${hubExe} task new *)`) && !rules.some((r) => r.includes("answer")), `allowed tools: ${rules}`);
+  await page.click(".new-btn");
+  assert(await page.isChecked(".modal .lead-check input"), "the choice is remembered");
+  await page.click('.modal button:has-text("取消")');
+
+  log("主对话: a badge in the sidebar, first in its project");
+  const bossRow = page.locator(`.session:has(.session-name:has-text("${boss}"))`);
+  await bossRow.locator(".lead-mark").waitFor();
+  assert((await leadGroup.locator(".session .session-name").first().innerText()).includes(boss), "first in its project");
+
+  log("主对话: it dispatches; with task next in the background it shows as free (空闲 · 1 个任务在做), not working");
+  const bossEnv = { ...gitEnv, TMUX_PANE: bossPane };
+  const bcli = (args) => execFileSync(bin, ["task", ...args], { env: bossEnv, cwd: proj, encoding: "utf8" });
+  const nexts = [];
+  const startNext = () => {
+    const n = { out: "", code: null };
+    const p = spawn(bin, ["task", "next"], { env: bossEnv, cwd: proj, stdio: ["ignore", "pipe", "pipe"] });
+    p.stdout.on("data", (d) => (n.out += d));
+    p.stderr.on("data", (d) => (n.out += d));
+    p.on("exit", (c) => (n.code = c));
+    nexts.push(n);
+    return n;
+  };
+  const idOf = (text) => text.match(/^\s+([0-9a-f]{10})\s+会话/m)?.[1];
+  const newA = bcli(["new", "Write slow notes for the lead"]);
+  const ta2 = idOf(newA);
+  assert(ta2 && newA.includes(`run_in_background 运行下面这条命令`) && newA.includes(`task next`) && !newA.includes("task wait"), `lead's task new:\n${newA}`);
+  const n1 = startNext();
+  const bossNow = async () => (await api("/api/state")).sessions.find((x) => x.name === boss);
+  await until(async () => {
+    const b = await bossNow();
+    return b.status === "idle" && b.activity === "1 个任务在做";
+  }, "lead idle with its task count", 10000);
+  await bossRow.locator('.session-sub:has-text("空闲 · 1 个任务在做")').waitFor();
+  assert(n1.code === null, "next waits while the task works");
+
+  log("主对话: a second dispatch while next waits says so; a worker's question wakes it");
+  const newB = bcli(["new", "choose a format for the lead export"]);
+  const tb2 = idOf(newB);
+  assert(tb2 && newB.includes("后台已经有一个 task next 在等") && !newB.includes("task wait"), `second task new:\n${newB}\nfirst next (${n1.code}):\n${n1.out}\ntasks: ${JSON.stringify((await api("/api/state")).tasks.filter((t) => t.parent === boss))}`);
+  await until(() => n1.code !== null, "next exits on the question", 20000);
+  assert(n1.code === 0 && n1.out.includes(`${tb2} · 在问问题`) && n1.out.includes("1. Yes, CSV") && n1.out.includes(`task answer ${tb2} 编号`) && n1.out.includes("还有 1 个任务没出结果"), `next on a question (${n1.code}):\n${n1.out}`);
+  assert(!n1.out.includes(ta2), "the working task is not reported");
+
+  log("主对话: open, it shows its tasks in a strip; a tap opens the worker");
+  const n2 = startNext();
+  await until(async () => (await bossNow()).activity === "1 个任务在做，1 个在等回答", "counts with the open question", 10000);
+  await bossRow.click();
+  const strip = page.locator(".term-wrap:visible .lead-strip");
+  await strip.locator(`.lead-task[data-task="${ta2}"]`).waitFor();
+  await strip.locator(`.lead-task.ts-waiting[data-task="${tb2}"]`).waitFor();
+  await page.screenshot({ path: join(out, "13-lead.png") });
+  {
+    const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+    await phone.addCookies([{ name: "claudehub", value: token, url: base }]);
+    const m = await phone.newPage();
+    m.on("pageerror", (e) => pageErrors.push("phone: " + String(e)));
+    await m.goto(base);
+    await m.tap(".menu-btn");
+    await m.waitForSelector(".sidebar.open");
+    await m.locator(`.session:has(.session-name:has-text("${boss}")) .lead-mark`).waitFor();
+    await m.screenshot({ path: join(out, "13-phone-lead-sidebar.png") });
+    await m.tap(`.session:has(.session-name:has-text("${boss}"))`);
+    await m.waitForSelector(".sidebar.open", { state: "detached" });
+    await m.locator(`.term-wrap:visible .lead-strip .lead-task[data-task="${tb2}"]`).waitFor();
+    const w = await m.evaluate(() => [document.documentElement.scrollWidth, innerWidth]);
+    assert(w[0] <= w[1], `the strip fits the phone (${w})`);
+    await m.screenshot({ path: join(out, "13-phone-lead.png") });
+    await phone.close();
+  }
+  const wb = (await api("/api/state")).tasks.find((t) => t.id === tb2);
+  await strip.locator(`.lead-task[data-task="${tb2}"]`).click();
+  await page.waitForSelector(`.session.active >> text=${wb.session}`);
+  assert(!(await page.locator(".term-wrap:visible .lead-strip").count()), "a worker has no strip");
+
+  log("主对话: task answer picks the option; each result is reported once, and then next has nothing to wait for");
+  const ans = bcli(["answer", tb2.slice(0, 6), "1"]);
+  assert(ans.includes("选了 1（Yes, CSV）") && ans.includes("后台已经有一个 task next 在等"), `answer:\n${ans}`);
+  await until(() => screen(wb.session).includes("answered: 1"), "the worker got the answer");
+  let seen = "";
+  for (let n = n2; ; n = startNext()) {
+    await until(() => n.code !== null, "next exits on a result", 30000);
+    assert(n.code === 0, `next failed:\n${n.out}`);
+    seen += n.out;
+    if (seen.includes(`${ta2} · 做完了`) && seen.includes(`${tb2} · 做完了`)) break;
+    assert(nexts.length < 6, `too many rounds:\n${seen}`);
+  }
+  assert(seen.split(`${ta2} · 做完了`).length === 2 && seen.split(`${tb2} · 做完了`).length === 2, `each result once:\n${seen}`);
+  assert(seen.includes("任务做完了：Write slow notes") && nexts.at(-1).out.includes("没有别的任务在做了"), `last words and the end:\n${seen}`);
+  const nLast = startNext();
+  await until(() => nLast.code !== null, "next with nothing live exits at once", 5000);
+  assert(nLast.code === 0 && nLast.out.includes("没有在做的任务") && !nLast.out.includes(ta2) && !nLast.out.includes(tb2), `nothing to wait for:\n${nLast.out}`);
+
+  log("主对话: the overview card carries the badge too");
+  await page.click('nav.tabs button:has-text("总览")');
+  await page.locator(`.board-card[data-session="${boss}"] .lead-mark`).waitFor();
+  assert(bcli(["finish", ta2]).includes("已删除") && bcli(["finish", tb2]).includes("已删除"), "the lead's workers cleaned up");
+  tmux("kill-session", "-t", `=${boss}`);
 
   log("upgrade: 用量 shows the running version and 已是最新 (a throwaway clone; this checkout is never touched)");
   const realGit = (...a) => execFileSync("git", ["-C", root, ...a], { encoding: "utf8", env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } });
